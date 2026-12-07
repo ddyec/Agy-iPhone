@@ -406,7 +406,7 @@ struct NativeMarkdownTable: View {
         }
         return content
             .font(isHeader ? .footnote.weight(.semibold) : .footnote)
-            .foregroundStyle(isHeader ? .primary : .primary.opacity(0.92))
+            .foregroundStyle(isHeader ? Color.primary : Color.primary.opacity(0.92))
             .multilineTextAlignment(.leading)
             .lineSpacing(2)
             .textSelection(.enabled)
