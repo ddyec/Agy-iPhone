@@ -345,11 +345,17 @@ private struct AGYConversationScreen: View {
     let onPickDocuments: () -> Void
 
     @State private var following = true
+    @State private var userInteracting = false
+    @State private var nearBottom = true
     @State private var jumpToLatest = 0
     @State private var composerFocused = false
 
     private var displayedSession: AGYSession? {
         store.selected?.id == sessionID ? store.selected : nil
+    }
+
+    private var scrollTrigger: String {
+        "\(sessionID)-\(displayedSession?.revision ?? 0)-\(displayedSession?.messages?.count ?? 0)-\(displayedSession?.approvals?.count ?? 0)-\(outputMode)"
     }
 
     private var activeInbox: [AGYInboxItem] {
@@ -387,29 +393,25 @@ private struct AGYConversationScreen: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 14)
-                .background(NativeScrollFollow(conversation: sessionID, active: true, jump: jumpToLatest, following: $following).frame(width: 0, height: 0))
             }
+            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: displayedSession?.id) { _, newID in
-                guard newID != nil, following else { return }
-                DispatchQueue.main.async {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
-            }
-            .onChange(of: displayedSession?.messages?.count ?? 0) { oldCount, newCount in
-                guard newCount > 0, (oldCount == 0 || following) else { return }
+            .modifier(NativeScrollTrackingModifier(
+                following: $following,
+                userInteracting: $userInteracting,
+                nearBottom: $nearBottom
+            ))
+            .onChange(of: scrollTrigger) { _, _ in
+                guard following && !userInteracting else { return }
                 DispatchQueue.main.async {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
             .onChange(of: jumpToLatest) { _, _ in
+                following = true
+                nearBottom = true
                 DispatchQueue.main.async {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
-            }
-            .onAppear {
-                if displayedSession != nil && following {
-                    DispatchQueue.main.async {
+                    withAnimation(.snappy(duration: 0.22)) {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
@@ -480,6 +482,47 @@ private struct AGYConversationScreen: View {
                 .accessibilityLabel("新建对话")
                 .disabled(store.busy || store.pending != nil)
             }
+        }
+    }
+}
+
+private struct NativeScrollTrackingModifier: ViewModifier {
+    @Binding var following: Bool
+    @Binding var userInteracting: Bool
+    @Binding var nearBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    switch newPhase {
+                    case .interacting:
+                        userInteracting = true
+                        following = false
+                    case .idle:
+                        userInteracting = false
+                        if nearBottom { following = true }
+                    default:
+                        break
+                    }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let maxOffset = max(-geo.contentInsets.top, geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
+                    let distance = maxOffset - geo.contentOffset.y
+                    return distance.isFinite && distance <= 48
+                } action: { _, isNearBottom in
+                    nearBottom = isNearBottom
+                    if !userInteracting && isNearBottom {
+                        following = true
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12).onChanged { _ in
+                        following = false
+                    }
+                )
         }
     }
 }
@@ -1244,8 +1287,19 @@ private struct AGYConversationTranscript: View, Equatable {
         (selected?.messages ?? []).flatMap(\.presented)
     }
 
+    private var presentedTurns: [NativeConversationTurn] {
+        NativeConversationPresentation.turns(presentedMessages, live: nil, running: selected?.running ?? false)
+    }
+
+    private var useEagerStack: Bool {
+        if outputMode == NativeOutputMode.original.rawValue {
+            return presentedMessages.count <= 120
+        }
+        return presentedTurns.count <= 60
+    }
+
     var body: some View {
-        if presentedMessages.count <= 100 {
+        if useEagerStack {
             VStack(alignment: .leading, spacing: 14) {
                 transcriptRows
             }
@@ -1267,7 +1321,7 @@ private struct AGYConversationTranscript: View, Equatable {
                     }
                 } else {
                     NativeConversationTurns(
-                        turns: NativeConversationPresentation.turns(presentedMessages, live: nil, running: selected?.running ?? false),
+                        turns: presentedTurns,
                         mode: NativeOutputMode(rawValue: outputMode) ?? .steps
                     )
                 }
