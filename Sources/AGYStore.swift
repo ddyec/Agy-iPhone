@@ -292,6 +292,11 @@ struct AGYDraftAttachment: Identifiable {
     func send(delivery: String? = nil) async {
         composer.flushActiveInput()
         guard canSend, let api else { return }
+        if selected?.running == true && steeringReady && approvalMode != "legacy",
+           draft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/btw") {
+            await btw()
+            return
+        }
         let selectedDelivery = delivery ?? (selected?.running == true ? "queue" : "normal")
         guard selectedDelivery != "steer" || (steeringReady && approvalMode != "legacy") else { error = "请先更新支持引导的网关"; return }
         guard selectedDelivery == "normal" || queueReady else { error = "请先更新支持排队的网关"; return }
@@ -351,6 +356,82 @@ struct AGYDraftAttachment: Identifiable {
         defer { if epoch == account { busy = false } }
         do { try await submit(p, api: api, account: account); error = nil }
         catch { if epoch == account { self.error = error.localizedDescription } }
+    }
+    func btw(customQuestion: String? = nil) async {
+        composer.flushActiveInput()
+        guard let api, let runningSession = selected, runningSession.running, pending == nil, !busy else { return }
+        let effectiveApproval = runningSession.approvalMode ?? approvalMode
+        guard steeringReady && effectiveApproval != "legacy" else {
+            error = "当前网关或审批策略暂不支持无损 BTW 顺便询问（请确认网关支持 steering 且非旧版策略）。"
+            return
+        }
+        let originalDraft = draft
+        let originalRefs = references
+        var raw = (customQuestion ?? originalDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        var clearedDraft = false
+        var sentRefs: [AGYFileEntry] = []
+        if customQuestion == nil && (!originalDraft.isEmpty || !originalRefs.isEmpty) {
+            sentRefs = originalRefs
+            draft = ""
+            references = []
+            saveDraft()
+            clearedDraft = true
+        }
+        if raw.lowercased().hasPrefix("/btw") {
+            raw = String(raw.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let prompt = raw.isEmpty
+            ? "[BTW · 顺便询问进度（不要中断当前任务）] 请用 1-2 句话简短汇报当前做到哪一步了、接下来准备做什么，然后继续执行原任务。"
+            : "[BTW · 顺便询问（不要中断当前任务）] \(raw)\n\n请先用 1-2 句话简短回答上述顺便提问，然后继续完成当前正在进行的任务。"
+
+        composer.dismissKeyboard()
+        busy = true; error = nil
+        let account = epoch, sid = runningSession.id
+        defer { if epoch == account { busy = false } }
+        do {
+            connection = "已发送 BTW 顺便询问…"
+            let updated: AGYSession = try await api.json(
+                "sessions/\(sid)/messages",
+                method: "POST",
+                body: .object([
+                    "text": .string(prompt),
+                    "requestID": .string(UUID().uuidString.lowercased()),
+                    "attachments": .array([]),
+                    "references": .array(sentRefs.map { .string($0.path) }),
+                    "delivery": .string("steer")
+                ])
+            )
+            guard epoch == account else { return }
+            if selected?.id == updated.id { selected = updated; watch(updated.id) }
+            await reload()
+        } catch {
+            if epoch == account {
+                if clearedDraft && pending == nil && selected?.id == sid {
+                    if draft.isEmpty { draft = originalDraft }
+                    if references.isEmpty { references = originalRefs }
+                    saveDraft()
+                }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+    func recallInbox(_ item: AGYInboxItem) async {
+        guard let api, selected?.id == item.sessionID, !busy else { return }
+        busy = true
+        let account = epoch, sid = item.sessionID
+        defer { if epoch == account { busy = false } }
+        do {
+            let updated: AGYSession = try await api.json("sessions/\(sid)/inbox/\(item.id)", method: "DELETE")
+            guard epoch == account, selected?.id == sid else { return }
+            selected = updated
+            let restored = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !restored.isEmpty {
+                let current = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                draft = current.isEmpty ? restored : restored + "\n" + draft
+                saveDraft()
+            }
+            watch(sid)
+        } catch { if epoch == account { self.error = error.localizedDescription } }
     }
     func changeInbox(_ item: AGYInboxItem, resume: Bool) async {
         guard let api, selected?.id == item.sessionID, !busy else { return }

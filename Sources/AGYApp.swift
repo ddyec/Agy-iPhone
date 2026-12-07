@@ -371,24 +371,50 @@ private struct AGYConversationScreen: View {
     }
 
     var body: some View {
-        ScrollView {
-            AGYConversationTranscript(
-                sessionID: sessionID,
-                selected: displayedSession,
-                outputMode: outputMode,
-                error: store.error,
-                pendingSessionID: store.pending?.sessionID,
-                busy: store.busy,
-                onSelectSession: { id in Task { await store.select(id) } },
-                onRetryPending: { Task { await store.retryPending() } }
-            )
-            .equatable()
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
-            .background(NativeScrollFollow(conversation: sessionID, active: true, jump: jumpToLatest, following: $following).frame(width: 0, height: 0))
+        ScrollViewReader { proxy in
+            ScrollView {
+                AGYConversationTranscript(
+                    sessionID: sessionID,
+                    selected: displayedSession,
+                    outputMode: outputMode,
+                    error: store.error,
+                    pendingSessionID: store.pending?.sessionID,
+                    busy: store.busy,
+                    onSelectSession: { id in Task { await store.select(id) } },
+                    onRetryPending: { Task { await store.retryPending() } }
+                )
+                .equatable()
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 14)
+                .background(NativeScrollFollow(conversation: sessionID, active: true, jump: jumpToLatest, following: $following).frame(width: 0, height: 0))
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: displayedSession?.id) { _, newID in
+                guard newID != nil, following else { return }
+                DispatchQueue.main.async {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: displayedSession?.messages?.count ?? 0) { oldCount, newCount in
+                guard newCount > 0, (oldCount == 0 || following) else { return }
+                DispatchQueue.main.async {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: jumpToLatest) { _, _ in
+                DispatchQueue.main.async {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onAppear {
+                if displayedSession != nil && following {
+                    DispatchQueue.main.async {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+            }
         }
-        .scrollDismissesKeyboard(.interactively)
         .overlay(alignment: .bottomTrailing) {
             if !following {
                 Button { jumpToLatest += 1 } label: {
@@ -530,6 +556,19 @@ private struct AGYComposerDock: View {
                                         .controlSize(.mini)
                                 }
                                 if ["pending", "held"].contains(item.status) {
+                                    Button {
+                                        Task {
+                                            await store.recallInbox(item)
+                                            focused = true
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                                            .font(.body)
+                                            .foregroundStyle(NativeTheme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("撤回并放回输入框编辑")
+
                                     Button { Task { await store.changeInbox(item, resume: false) } } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.body)
@@ -652,6 +691,17 @@ private struct AGYComposerDock: View {
                 }
                 .buttonStyle(.plain)
 
+                if running && store.steeringReady && store.approvalMode != "legacy" {
+                    AGYBtwPillButton(
+                        composer: store.composer,
+                        disabled: store.busy || store.pending != nil
+                    ) {
+                        focused = false
+                        store.composer.dismissKeyboard()
+                        Task { await store.btw() }
+                    }
+                }
+
                 Spacer(minLength: 0)
 
                 Menu {
@@ -705,6 +755,31 @@ private struct AGYComposerDock: View {
         .padding(.bottom, 8)
         .background(.bar)
         .overlay(alignment: .top) { Divider().opacity(0.45) }
+    }
+}
+
+private struct AGYBtwPillButton: View {
+    @ObservedObject var composer: AGYComposerState
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
+                    .font(.caption2)
+                Text(composer.hasContent ? "BTW 顺便问" : "BTW 问进度")
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(NativeTheme.accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(NativeTheme.accent.opacity(0.12), in: Capsule())
+            .overlay(Capsule().strokeBorder(NativeTheme.accent.opacity(0.32), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel("不中断当前任务，顺便询问进度或插话提问")
     }
 }
 
@@ -1170,7 +1245,18 @@ private struct AGYConversationTranscript: View, Equatable {
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 14) {
+        if presentedMessages.count <= 100 {
+            VStack(alignment: .leading, spacing: 14) {
+                transcriptRows
+            }
+        } else {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                transcriptRows
+            }
+        }
+    }
+
+    @ViewBuilder private var transcriptRows: some View {
             if !presentedMessages.isEmpty {
                 if outputMode == NativeOutputMode.original.rawValue {
                     ForEach(presentedMessages) { message in
@@ -1244,7 +1330,6 @@ private struct AGYConversationTranscript: View, Equatable {
             }
 
             Color.clear.frame(height: 1).id("bottom")
-        }
     }
 }
 

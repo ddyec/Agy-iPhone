@@ -131,7 +131,11 @@ struct NativeScrollFollow: UIViewRepresentable {
                 }
                 guard self.policy.mayFollow else { return }
                 let y = NativeScrollPolicy.target(content: Double(scroll.contentSize.height), viewport: Double(scroll.bounds.height), top: Double(scroll.adjustedContentInset.top), bottom: Double(scroll.adjustedContentInset.bottom))
-                if abs(Double(scroll.contentOffset.y) - y) > 1 { scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: CGFloat(y)), animated: false) }
+                if abs(Double(scroll.contentOffset.y) - y) > 1 {
+                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: CGFloat(y)), animated: false)
+                    scroll.setNeedsLayout()
+                    scroll.layoutIfNeeded()
+                }
             }
         }
     }

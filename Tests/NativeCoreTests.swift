@@ -45,6 +45,8 @@ import Foundation
         check(markdown.count == 3, "Markdown blocks")
         check(markdown[1] == .code("swift", "let x = 1"), "Code stays verbatim")
         check(markdown[2] == .table([["A", "B"], ["一", "二"]]), "Native table structure")
+        let compatTable = MarkdownBlock.parse("| Col 1 | Col 2 | Col 3 |\n| - | :-: | -: |\n| a\\|b | c |")
+        check(compatTable == [.table([["Col 1", "Col 2", "Col 3"], ["a|b", "c", ""]])], "GFM short separator, escaped pipe and padded columns")
         check(MarkdownBlock.parse("```\npartial") == [.code("", "partial")], "Unclosed streaming fence")
         let value = try WireValue.parse(#"{"future":{"nested":[true,null,1,"x"]},"huge":1e50}"#)
         check(try JSONDecoder().decode(WireValue.self, from: JSONEncoder().encode(value)) == value, "Unknown fields roundtrip")

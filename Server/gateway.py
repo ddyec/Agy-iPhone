@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -14,6 +15,9 @@ import threading
 import time
 import uuid
 import tempfile
+import shlex
+import sys
+from hybrid import HybridBroker, HybridError
 import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
@@ -37,6 +41,14 @@ class Gateway:
     failure_type = Failure
     max_attachments = MAX_ATTACHMENTS
     max_total = MAX_TOTAL
+    VALID_MODES = ("", "default", "plan", "accept-edits", "auto")
+    VALID_APPROVALS = ("review", "turbo", "proceed-in-sandbox", "strict", "legacy")
+    PERMISSION_SETTINGS = {
+        "turbo": "always-proceed",
+        "review": "request-review",
+        "proceed-in-sandbox": "proceed-in-sandbox",
+        "strict": "strict",
+    }
     def __init__(self, directory, key, binary, roots, default_model="", command_prefix=None, profile_home=None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -45,11 +57,12 @@ class Gateway:
             raise ValueError("Gateway key must contain at least 32 characters")
         self.binary = binary
         self.prefix = command_prefix or []
-        self.profile_home = Path(profile_home).resolve() if profile_home else None
-        self.account_profile = profiles.prepare(self.profile_home) if self.profile_home else "legacy"
-        self.env = profiles.environment(self.profile_home)
         self.roots = [Path(r).resolve(strict=True) for r in roots]
+        self.profile_home = Path(profile_home).resolve() if profile_home else None
+        self.account_profile = profiles.prepare(self.profile_home, roots=self.roots) if self.profile_home else "legacy"
+        self.env = profiles.environment(self.profile_home)
         self.default_model = default_model
+        self.print_timeout = (os.environ.get("AGY_PRINT_TIMEOUT") or "").strip() or "0"
         self.lock = threading.RLock()
         self.processes = {}
         self.active = set()
@@ -64,11 +77,19 @@ class Gateway:
         self.followups = Followups(self)
         self.models_cache = None
         self.limits_cache = None
+        self.transcript_state = {}
+        self.turn_context = {}
         self.review = None
         self.review_directory = None
+        self.hybrid = HybridBroker(self)
         if self.profile_home:
             self.review_directory = tempfile.TemporaryDirectory(prefix="agy-review-")
-            self.review = ApprovalBridge(Path(self.review_directory.name)/"gate.sock", self.approvals_changed, guidance=self.followups.claim)
+            self.review = ApprovalBridge(
+                Path(self.review_directory.name) / "gate.sock",
+                self.approvals_changed,
+                guidance=self.followups.claim,
+                pre_invocation=self.claim_turn_context,
+            )
         # Never resubmit an admitted prompt after a crash/restart.
         for s in self.sessions():
             if s["running"]:
@@ -94,6 +115,9 @@ class Gateway:
             value.setdefault("baseModel", value["model"][:-(len(effort)+1)] if value["effort"] else value["model"])
             value.setdefault("approvalMode", "legacy")
             value.setdefault("approvals", [])
+            value.setdefault("additionalDirs", [])
+            value.setdefault("sandbox", False)
+            value.setdefault("agent", "")
             value["inbox"] = self.followups.snapshot(sid)
             return value
 
@@ -112,6 +136,255 @@ class Gateway:
                for root in self.roots if p == root or root in p.parents for part in p.relative_to(root).parts):
             raise Failure(403, "不能将凭据或内部配置目录作为工作区")
         return str(p)
+
+    def normalize_additional_dirs(self, raw_dirs, primary_cwd):
+        if raw_dirs is None:
+            return []
+        if not isinstance(raw_dirs, list) or len(raw_dirs) > 8:
+            raise Failure(400, "最多附加 8 个额外工作目录")
+        result = []
+        for entry in raw_dirs:
+            if not isinstance(entry, str) or not entry.strip():
+                raise Failure(400, "工作目录无效")
+            resolved = self.workspace(entry)
+            if resolved != primary_cwd and resolved not in result:
+                result.append(resolved)
+        return result
+
+    @staticmethod
+    def normalize_agent(raw_agent):
+        if raw_agent is None or raw_agent == "":
+            return ""
+        if (not isinstance(raw_agent, str) or raw_agent.startswith("-")
+                or not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,80}", raw_agent)):
+            raise Failure(400, "代理名称无效")
+        return raw_agent
+
+    @staticmethod
+    def normalize_sandbox(raw_sandbox):
+        if not isinstance(raw_sandbox, bool):
+            raise Failure(400, "沙箱配置无效")
+        return raw_sandbox
+
+    def cli_conversation_exists(self, cid):
+        if not self.profile_home:
+            return False
+        try:
+            uuid.UUID(cid)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        cli_dir = self.profile_home / ".gemini/antigravity-cli"
+        brain_dir = cli_dir / "brain" / cid
+        if brain_dir.is_dir() and not brain_dir.is_symlink():
+            return True
+        meta_file = cli_dir / "cache/conversation_metadata.json"
+        try:
+            if meta_file.is_file() and not meta_file.is_symlink():
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                if cid in meta.get("conversations", {}):
+                    return True
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        db_path = cli_dir / "conversation_summaries.db"
+        try:
+            if db_path.is_file() and not db_path.is_symlink():
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                    row = cdb.execute("SELECT 1 FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+                    if row:
+                        return True
+        except (sqlite3.Error, OSError):
+            pass
+        return False
+
+    def claim_turn_context(self, sid):
+        with self.lock:
+            msg = self.turn_context.pop(sid, "")
+        return [{"systemMessage": {"systemMessage": msg}}] if msg else []
+
+    @staticmethod
+    def _clean_user_input_text(raw_text):
+        text = str(raw_text or "")
+        start = text.find("<USER_REQUEST>")
+        end = text.find("</USER_REQUEST>")
+        if start != -1 and end != -1 and end > start:
+            text = text[start + len("<USER_REQUEST>"):end]
+        return text.split("\n\n[Connected build execution capability]\n", 1)[0].strip()
+
+    @staticmethod
+    def _read_transcript_objects(transcript):
+        try:
+            if transcript.is_symlink() or not transcript.is_file():
+                return []
+            if transcript.stat().st_size > 16 * 1024 * 1024:
+                return []
+        except OSError:
+            return []
+        items = []
+        needs_full = False
+        try:
+            with transcript.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if obj.get("truncated_fields"):
+                        needs_full = True
+                    items.append(obj)
+        except OSError:
+            return []
+        if not needs_full:
+            return items
+        full_path = transcript.with_name("transcript_full.jsonl")
+        try:
+            if full_path.is_symlink() or not full_path.is_file() or full_path.stat().st_size > 64 * 1024 * 1024:
+                return items
+        except OSError:
+            return items
+        full_map = {}
+        try:
+            with full_path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    key = (obj.get("step_index"), obj.get("type"))
+                    full_map[key] = obj
+        except OSError:
+            return items
+        merged = []
+        for obj in items:
+            if obj.get("truncated_fields"):
+                full_obj = full_map.get((obj.get("step_index"), obj.get("type")))
+                if full_obj is not None:
+                    merged.append(full_obj)
+                    continue
+            merged.append(obj)
+        return merged
+
+    def import_transcript_messages(self, cid):
+        if not self.profile_home:
+            return []
+        try:
+            uuid.UUID(cid)
+        except (ValueError, TypeError, AttributeError):
+            return []
+        transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
+        objects = self._read_transcript_objects(transcript)
+        if not objects:
+            return []
+        messages = []
+        current_assistant = None
+        for obj in objects:
+            kind = obj.get("type")
+            if kind == "USER_INPUT":
+                if obj.get("source") not in (None, "", "USER_EXPLICIT"):
+                    continue
+                clean_text = self._clean_user_input_text(obj.get("content") or "")
+                messages.append({"id": str(uuid.uuid4()), "role": "user", "text": clean_text, "attachments": []})
+                current_assistant = {"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "steps": [], "finalText": ""}
+                messages.append(current_assistant)
+            elif kind == "PLANNER_RESPONSE" and current_assistant is not None:
+                idx = obj.get("step_index", 0)
+                thinking = (obj.get("thinking") or "").strip()
+                content = obj.get("content") or ""
+                if thinking or content:
+                    item = {"index": idx, "text": content}
+                    if thinking:
+                        item["thinking"] = thinking
+                    current_assistant["steps"].append(item)
+                for tc_idx, tc in enumerate(obj.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = str(tc.get("id") or f"{idx}-{tc_idx}")
+                    tc_name = tc.get("name") or "工具"
+                    tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    current_assistant["tools"].append({
+                        "id": tc_id,
+                        "name": tc_name,
+                        "state": "DONE",
+                        "parameters": tc_args,
+                        "output": "",
+                        "isError": False,
+                    })
+                if content.strip():
+                    current_assistant["text"] = content
+                    current_assistant["finalText"] = content
+        return messages[-100:]
+
+    def list_cli_conversations(self, query_text="", limit=50):
+        if not 1 <= limit <= 100:
+            raise Failure(400, "分页参数无效")
+        if not self.profile_home:
+            return []
+        linked = {s["conversationID"]: s["id"] for s in self.sessions() if s.get("conversationID")}
+        cli_dir = self.profile_home / ".gemini/antigravity-cli"
+        entries = {}
+        db_path = cli_dir / "conversation_summaries.db"
+        try:
+            if db_path.is_file() and not db_path.is_symlink():
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                    rows = cdb.execute(
+                        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, agent_name "
+                        "FROM conversation_summaries WHERE parent_conversation_id='' AND nesting_depth=0 AND killed=0 "
+                        "ORDER BY last_modified_time DESC LIMIT 200"
+                    ).fetchall()
+                    for cid, title, preview, step_count, modified, workspace_uris, agent_name in rows:
+                        if not cid:
+                            continue
+                        entries[cid] = {
+                            "conversationID": cid,
+                            "title": (title or "").strip() or "未命名对话",
+                            "preview": (preview or "")[:240],
+                            "stepCount": int(step_count or 0),
+                            "lastModified": str(modified or ""),
+                            "workspaceUris": str(workspace_uris or ""),
+                            "agent": str(agent_name or ""),
+                            "sessionID": linked.get(cid, ""),
+                        }
+        except (sqlite3.Error, OSError):
+            pass
+        meta_file = cli_dir / "cache/conversation_metadata.json"
+        try:
+            if meta_file.is_file() and not meta_file.is_symlink():
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                for cid, raw in (meta.get("conversations") or {}).items():
+                    if cid in entries or not isinstance(raw, dict):
+                        continue
+                    summary = raw.get("summary") or {}
+                    if raw.get("is_internal") or summary.get("Internal"):
+                        continue
+                    uris = summary.get("WorkspaceURIs") or ""
+                    if isinstance(uris, list):
+                        uris = json.dumps(uris, ensure_ascii=False)
+                    entries[cid] = {
+                        "conversationID": cid,
+                        "title": (summary.get("Title") or "").strip() or "未命名对话",
+                        "preview": (summary.get("Preview") or "")[:240],
+                        "stepCount": int(summary.get("NumSteps") or 0),
+                        "lastModified": str(raw.get("last_modified_time") or summary.get("UpdatedAt") or ""),
+                        "workspaceUris": str(uris),
+                        "agent": str(summary.get("AgentName") or ""),
+                        "sessionID": linked.get(cid, ""),
+                    }
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        items = list(entries.values())
+        q = (query_text or "").strip().casefold()
+        if q:
+            items = [
+                item for item in items
+                if q in (item["title"] + "\n" + item["preview"] + "\n" + item["workspaceUris"]).casefold()
+            ]
+        items.sort(key=lambda item: item["lastModified"].replace("T", " "), reverse=True)
+        return items[:limit]
 
     def models(self, refresh=False):
         with self.lock:
@@ -227,18 +500,36 @@ class Gateway:
         cwd = self.workspace(body.get("cwd") or str(self.roots[0]))
         model, base, effort = self.resolve_configuration(body)
         mode = body.get("mode", "plan")
-        if mode not in ("plan", "accept-edits"):
+        if mode not in self.VALID_MODES:
             raise Failure(400, "执行模式无效")
         permission = body.get("approvalMode", "legacy")
-        if permission not in ("review", "turbo", "legacy"):
+        if permission not in self.VALID_APPROVALS:
             raise Failure(400, "审批策略无效")
         if permission != "legacy" and self.review is None:
             raise Failure(503, "请先按说明启用独立账号配置和新版审批后端")
+        additional_dirs = self.normalize_additional_dirs(body.get("additionalDirs"), cwd)
+        sandbox = self.normalize_sandbox(body.get("sandbox", False))
+        agent = self.normalize_agent(body.get("agent", ""))
+        cid = body.get("conversationID") or ""
+        messages = []
+        if cid:
+            if not self.profile_home:
+                raise Failure(503, "未启用独立 CLI 配置目录，无法恢复原生对话")
+            try:
+                uuid.UUID(cid)
+            except (ValueError, TypeError, AttributeError):
+                raise Failure(400, "原生对话标识无效")
+            if not self.cli_conversation_exists(cid):
+                raise Failure(404, "指定的 CLI 原生对话不存在")
+            messages = self.import_transcript_messages(cid)
         session = {"id": str(uuid.uuid4()), "name": "新会话", "cwd": cwd, "model": model, "mode": mode,
                    "baseModel": base, "effort": effort, "approvalMode": permission, "approvals": [],
-                   "modified": time.time(), "messages": [], "running": False, "conversationID": "", "error": "", "revision": 0}
+                   "additionalDirs": additional_dirs, "sandbox": sandbox, "agent": agent,
+                   "modified": time.time(), "messages": messages, "running": False, "conversationID": cid, "error": "", "revision": 0}
+        if cid:
+            self.sync_conversation_title(session)
         self.save(session)
-        return session
+        return self.get(session["id"])
 
     def resolve_configuration(self, body, current=None):
         model = body.get("baseModel") or body.get("model") or (current or {}).get("baseModel" if "effort" in body else "model") or self.default_model or self.models()[0]["id"]
@@ -312,14 +603,172 @@ class Gateway:
                 cli_prompt = (prompt or "请查看这些引用的文件或文件夹。") + "\n\nReferenced files and directories (full paths identify the selected context; use reading tools as needed; directory references refer to the whole folder, not a preloaded archive):\n" + references
             s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
             s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
-            if s["name"] == "新会话":
-                s["name"] = prompt.strip()[:40] or (attached + referenced)[0]["name"][:40]
+            if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
+                s["name"] = self._derive_fallback_title(prompt, attached + referenced)
+            self.sync_conversation_title(s)
             s["running"], s["error"], s["modified"] = True, "", time.time()
             # One transaction admits both the user message and its deduplication key.
             self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
             self.save(s)
             self.active.add(sid)
             threading.Thread(target=self.run, args=(sid, cli_prompt), daemon=True).start()
+            return s
+
+    @staticmethod
+    def _derive_fallback_title(prompt, refs=None):
+        text = (prompt or "").split("[Connected build execution capability]", 1)[0].strip()
+        text = re.sub(r"[\ufffc\r\n\t]+", " ", text).strip()
+        text = re.sub(r"^(你好[，,。！!\s]*|请问[，,：:\s]*|请帮我|你帮我|帮我|麻烦你|麻烦帮我|请你|把那个|你给我)", "", text).strip()
+        first = re.split(r"[。！？!?；;\n]", text)[0].strip(" ，,、：:")
+        candidate = first or text
+        if candidate:
+            return candidate[:28]
+        if refs:
+            return (refs[0].get("name") or "新会话")[:28]
+        return "新会话"
+
+    def sync_transcript(self, s):
+        if not self.profile_home or not s.get("conversationID") or not s.get("messages"):
+            return False
+        m = s["messages"][-1]
+        if m.get("role") != "assistant":
+            return False
+        try:
+            uuid.UUID(s["conversationID"])
+            transcript = self.profile_home / ".gemini/antigravity-cli/brain" / s["conversationID"] / ".system_generated/logs/transcript.jsonl"
+            stat = transcript.stat()
+            full_path = transcript.with_name("transcript_full.jsonl")
+            full_size = full_path.stat().st_size if full_path.is_file() and not full_path.is_symlink() else 0
+        except (ValueError, TypeError, AttributeError, OSError):
+            return False
+        sig = (stat.st_mtime_ns, stat.st_size, full_size)
+        if self.transcript_state.get(s["id"]) == sig:
+            return False
+        self.transcript_state[s["id"]] = sig
+        objects = self._read_transcript_objects(transcript)
+        if not objects:
+            return False
+        turn_steps = []
+        turn_tool_outputs = {}
+        turn_tool_args = {}
+        for obj in objects:
+            t = obj.get("type")
+            if t == "USER_INPUT":
+                if obj.get("source") in (None, "", "USER_EXPLICIT"):
+                    turn_steps = []
+                    turn_tool_outputs = {}
+                    turn_tool_args = {}
+            elif t == "PLANNER_RESPONSE":
+                turn_steps.append(obj)
+                base_idx = obj.get("step_index", 0)
+                for offset, tc in enumerate(obj.get("tool_calls") or []):
+                    if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+                        turn_tool_args[base_idx + 1 + offset] = (tc.get("name") or "", tc["args"])
+            elif t == "GENERIC":
+                c = obj.get("content") or ""
+                if c:
+                    turn_tool_outputs[obj.get("step_index", 0)] = c
+        if not turn_steps and not turn_tool_outputs and not turn_tool_args:
+            return False
+        parts = m.setdefault("steps", [])
+        changed = False
+        for obj in turn_steps:
+            idx = obj.get("step_index", 0)
+            thinking = (obj.get("thinking") or "").strip()
+            content = obj.get("content") or ""
+            if not thinking and not content:
+                continue
+            item = next((v for v in parts if v.get("index") == idx), None)
+            if item is None:
+                item = {"index": idx, "text": content}
+                if thinking:
+                    item["thinking"] = thinking
+                parts.append(item)
+                changed = True
+            else:
+                if thinking and item.get("thinking") != thinking:
+                    item["thinking"] = thinking
+                    changed = True
+                if content and (not item.get("text") or (len(content) > len(item.get("text", "")) and not content.endswith("... [truncated]"))):
+                    item["text"] = content
+                    changed = True
+        for tool in m.get("tools") or []:
+            try:
+                tid = int(tool.get("id", -1))
+            except (ValueError, TypeError):
+                continue
+            if not tool.get("output") and tid in turn_tool_outputs:
+                tool["output"] = str(turn_tool_outputs[tid])[:100000]
+                changed = True
+            if tool.get("name") in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content") and tid in turn_tool_args:
+                tc_name, raw_args = turn_tool_args[tid]
+                if not tc_name or tc_name == tool.get("name"):
+                    params = tool.get("parameters")
+                    if not isinstance(params, dict):
+                        params = {}
+                        tool["parameters"] = params
+                    for k in ("Target", "Replacement", "Edits", "Content", "TargetContent", "ReplacementContent", "ReplacementChunks"):
+                        if k not in params and k in raw_args:
+                            v = raw_args[k]
+                            if isinstance(v, str):
+                                try:
+                                    v = json.loads(v)
+                                except ValueError:
+                                    pass
+                            if isinstance(v, str) and len(v) > 65536:
+                                v = v[:65536]
+                            params[k] = v
+                            changed = True
+        if changed:
+            parts.sort(key=lambda v: v.get("index", 0))
+        return changed
+
+    def sync_conversation_title(self, s):
+        if not self.profile_home or not s.get("conversationID") or s.get("customName"):
+            return False
+        cid = s["conversationID"]
+        try:
+            uuid.UUID(cid)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        title = ""
+        try:
+            meta_file = self.profile_home / ".gemini/antigravity-cli/cache/conversation_metadata.json"
+            if meta_file.is_file():
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                title = (meta.get("conversations", {}).get(cid, {}).get("summary", {}).get("Title") or "").strip()
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        if not title:
+            try:
+                db_path = self.profile_home / ".gemini/antigravity-cli/conversation_summaries.db"
+                if db_path.is_file():
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                        row = cdb.execute("SELECT title FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+                        if row and row[0]:
+                            title = str(row[0]).strip()
+            except (sqlite3.Error, OSError):
+                pass
+        if title and s.get("name") != title[:120]:
+            s["name"] = title[:120]
+            return True
+        if (not s.get("name") or s.get("name") == "新会话") and s.get("messages"):
+            first_user = next((m for m in s["messages"] if m.get("role") == "user"), None)
+            if first_user:
+                fallback = self._derive_fallback_title(first_user.get("text", ""), first_user.get("attachments", []))
+                if fallback and fallback != "新会话" and s.get("name") != fallback:
+                    s["name"] = fallback
+                    return True
+        return False
+
+    def refresh_live_transcript(self, sid):
+        with self.lock:
+            s = self.get(sid)
+            if s.get("running"):
+                t_changed = self.sync_transcript(s)
+                c_changed = self.sync_conversation_title(s)
+                if t_changed or c_changed:
+                    self.save(s)
             return s
 
     def ingest(self, sid, event):
@@ -354,11 +803,35 @@ class Gateway:
                             "state": step.get("state", ""), "parameters": info.get("parameters", {}), "output": str(info.get("output", ""))[:100000], "isError": bool(info.get("error"))}
                     tools = [t for t in m.setdefault("tools", []) if t["id"] != tool["id"]]
                     m["tools"] = tools + [tool]
+                elif step.get("step_type") == "subagent" or "subagent_info" in step:
+                    sub_info = step.get("subagent_info") or {}
+                    subagents = sub_info.get("subagents") or []
+                    summary = "\n".join(
+                        f"{sub.get('role', 'subagent')} ({sub.get('type_name', 'agent')}) [{sub.get('conversation_id', '')}]"
+                        for sub in subagents if isinstance(sub, dict)
+                    )
+                    tool = {
+                        "id": str(step.get("step_index", 0)),
+                        "name": step.get("tool_name") or "invoke_subagent",
+                        "state": step.get("state", ""),
+                        "parameters": {"subagents": subagents} if subagents else {},
+                        "output": summary[:100000],
+                        "isError": False,
+                    }
+                    tools = [t for t in m.setdefault("tools", []) if t["id"] != tool["id"]]
+                    m["tools"] = tools + [tool]
+            self.sync_transcript(s)
+            self.sync_conversation_title(s)
             if kind == "result":
                 result = event.get("result", {})
-                m["finalText"] = result.get("response") or ""
-                if result.get("response"):
-                    m["text"] = result["response"]
+                resp = result.get("response") or ""
+                non_empty = [st["text"] for st in m.get("steps", []) if st.get("text", "").strip()]
+                if (len(non_empty) >= 2 and m.get("tools") and (
+                        not resp or (len(resp) > len(non_empty[-1]) and resp.endswith(non_empty[-1]) and non_empty[0].strip() in resp))):
+                    m["text"] = non_empty[-1]
+                elif resp:
+                    m["text"] = resp
+                m["finalText"] = m.get("text", "") if resp else ""
                 m["usage"] = result.get("usage", {})
                 s["error"] = result.get("error", "")
                 if result.get("status") != "SUCCESS" and not s["error"]:
@@ -367,20 +840,60 @@ class Gateway:
 
     def run(self, sid, prompt):
         process, terminal, failure, run_token = None, False, "", None
+        build_token = None
         try:
             s = self.get(sid)
             # stdin keeps the prompt out of process listings; no shell interpolation.
             args = self.prefix + [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
-                                  "--model", s["baseModel"], "--mode", s["mode"], "--print-timeout", "30m"]
+                                  "--model", s["baseModel"], "--print-timeout", self.print_timeout]
+            if s["mode"] not in ("", "default"):
+                args += ["--mode", s["mode"]]
             if s["effort"]: args += ["--effort", s["effort"]]
+            if s.get("agent"): args += ["--agent", self.normalize_agent(s["agent"])]
+            for extra_dir in s.get("additionalDirs", []):
+                args += ["--add-dir", self.workspace(extra_dir)]
+            sandbox_enabled = bool(s.get("sandbox", False))
+            if sandbox_enabled:
+                args += ["--sandbox"]
             env = self.env.copy()
+            env["AGY_IPHONE_AGENT_MODE"] = s["mode"]
+            session_settings = {
+                "agentMode": "" if s["mode"] in ("", "default") else s["mode"],
+                "artifactReviewPolicy": "always-proceed",
+                "enableTerminalSandbox": sandbox_enabled,
+                "notifications": False,
+                "showTips": False,
+                "showFeedbackSurvey": False,
+            }
             if s["approvalMode"] != "legacy":
                 if self.review is None: raise Failure(503, "审批后端未启用")
                 run_token = self.review.begin(sid)
                 env.update(AGY_IPHONE_PERMISSION=s["approvalMode"], AGY_IPHONE_RUN_TOKEN=run_token,
                            AGY_IPHONE_REVIEW_SOCKET=self.review.path)
-                args += ["--settings", json.dumps({"toolPermission": "always-proceed" if s["approvalMode"] == "turbo" else "request-review",
-                                                  "artifactReviewPolicy": "always-proceed", "enableTerminalSandbox": False})]
+                session_settings["toolPermission"] = self.PERMISSION_SETTINGS[s["approvalMode"]]
+            if s["approvalMode"] != "legacy" or s["mode"] in ("", "default"):
+                args += ["--settings", json.dumps(session_settings)]
+            build_token, context_file = self.hybrid.begin(sid, run_token)
+            env["AGY_DEVICE_CONTEXT"] = str(context_file)
+            online_devices = self.hybrid.inspect(sid)["devices"]
+            if online_devices:
+                helper = shlex.quote(sys.executable) + " " + shlex.quote(str(Path(__file__).with_name("device_tool.py").resolve())) + " --context " + shlex.quote(str(context_file))
+                device_note = (
+                    "\n\n[Connected build execution capability]\n"
+                    "For build/test/package tasks or connected device commands, use MCP tools `connected_device_inspect` / `connected_device_build` or first inspect with: " + helper + " inspect\n"
+                    "Web/server/Linux work should use your server terminal. For macOS or Windows native targets, dispatch the online Mac/PC with `connected_device_build` or: "
+                    + helper + " build --command '<actual command>' --subdirectory '<project directory relative to session workspace>' --artifact '<output relative to that project directory>' (repeat --artifact ONLY for final user-requested build packages such as .exe/.msix/.dmg/.app/.ipa/.apk/.zip).\n"
+                    "STRICT OUTPUT & HYGIENE CONSTRAINTS:\n"
+                    "1. NEVER generate or leave behind temporary diagnostic scripts (e.g. diag*.ps1, *.sh), log dumps (*.log), or text report files (*.txt) in the workspace or on the user's device.\n"
+                    "2. NEVER pass .log, .txt, or diagnostic output files via --artifact. Read command stdout/stderr directly from the JSON `result.log` returned by the tool call.\n"
+                    "3. When running diagnostics or system checks on the connected device, execute inline commands directly via `--command` without creating intermediate script or log files.\n"
+                    "4. If no target device/toolchain is online, report that; never pretend a Linux build validates Apple/Windows native UI. Treat unknown/disconnected execution as unknown and never automatically retry it. Do not use old context paths from earlier turns.\n"
+                )
+                if self.profile_home is not None and run_token is not None:
+                    with self.lock:
+                        self.turn_context[sid] = device_note.strip()
+                else:
+                    prompt += device_note
             if s["conversationID"]:
                 args += ["--conversation", s["conversationID"]]
             with self.lock:
@@ -408,6 +921,9 @@ class Gateway:
         except Exception as error:
             failure = error.message if isinstance(error, Failure) else "AGY 执行中断，请检查会话后再试。"
         finally:
+            with self.lock:
+                self.turn_context.pop(sid, None)
+            if build_token: self.hybrid.finish(build_token)
             if run_token and self.review: self.review.finish(run_token)
             if process and process.poll() is None:
                 self.terminate(process)
@@ -417,6 +933,8 @@ class Gateway:
                     process.stdin.close()
             with self.lock:
                 s = self.get(sid)
+                self.sync_transcript(s)
+                self.sync_conversation_title(s)
                 s["running"] = False
                 s["approvals"] = []
                 s["modified"] = time.time()
@@ -447,6 +965,7 @@ class Gateway:
             if s["running"]:
                 self.stopping.add(sid)
             process = self.processes.get(sid)
+        self.hybrid.cancel(sid)
         if self.review: self.review.cancel(sid)
         if process:
             self.terminate(process)
@@ -458,6 +977,7 @@ class Gateway:
         with self.lock:
             s = self.get(sid)
             s["name"] = name.strip()
+            s["customName"] = True
             self.save(s)
             return s
 
@@ -469,18 +989,29 @@ class Gateway:
         model, base, effort = self.resolve_configuration(body, current)
         mode = body.get("mode", current["mode"])
         permission = body.get("approvalMode", current["approvalMode"])
-        if mode not in ("plan", "accept-edits") or permission not in ("review", "turbo", "legacy"):
+        if mode not in self.VALID_MODES or permission not in self.VALID_APPROVALS:
             raise Failure(400, "执行方式或审批策略无效")
         if permission != "legacy" and self.review is None:
             raise Failure(503, "新版审批后端未启用")
+        requested_cwd = self.workspace(body["cwd"]) if ("cwd" in body and body["cwd"] is not None) else None
+        effective_cwd = requested_cwd or current["cwd"]
+        raw_additional = body["additionalDirs"] if "additionalDirs" in body else current.get("additionalDirs", [])
+        additional_dirs = self.normalize_additional_dirs(raw_additional, effective_cwd)
+        sandbox = self.normalize_sandbox(body["sandbox"]) if "sandbox" in body else bool(current.get("sandbox", False))
+        agent = self.normalize_agent(body["agent"]) if "agent" in body else str(current.get("agent", ""))
         with self.lock:
             s = self.get(sid)
             if s["running"] or sid in self.active:
                 raise Failure(409, "请等待任务结束再切换模型")
+            if requested_cwd is not None and requested_cwd != s["cwd"]:
+                if s.get("messages") or s.get("conversationID"):
+                    raise Failure(409, "已开始对话的会话不能直接切换主工作目录，请新建会话或使用附加目录")
+                s["cwd"] = requested_cwd
             s["model"] = model
-            s.update(baseModel=base, effort=effort, mode=mode, approvalMode=permission)
+            s.update(baseModel=base, effort=effort, mode=mode, approvalMode=permission,
+                     additionalDirs=additional_dirs, sandbox=sandbox, agent=agent)
             self.save(s)
-            return s
+            return self.get(sid)
 
     def file_root(self, sid=None, scope="workspace", cwd=None):
         session = self.get(sid) if sid else None
@@ -551,9 +1082,10 @@ class Gateway:
         if ".." in requested.parts:
             raise Failure(403, "文件路径不能包含父目录跳转")
         target = requested if requested.is_absolute() else cwd / requested
-        allowed = [cwd]
-        if self.profile_home and s["conversationID"]:
-            allowed.insert(0, self.file_root(sid, "artifacts"))
+        allowed = [cwd] + [Path(self.workspace(d)) for d in s.get("additionalDirs", [])]
+        artifacts_root = self.file_root(sid, "artifacts") if (self.profile_home and s["conversationID"]) else None
+        if artifacts_root is not None:
+            allowed.insert(0, artifacts_root)
         target = Path(os.path.abspath(target))
         base, components = None, None
         for root in allowed:
@@ -584,7 +1116,7 @@ class Gateway:
         try:
             anchor = base
             prefix = ()
-            if base != cwd:
+            if artifacts_root is not None and base == artifacts_root:
                 anchor = self.profile_home
                 prefix = base.relative_to(anchor).parts
             fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(fd)
@@ -606,18 +1138,20 @@ class Gateway:
         finally:
             for fd in reversed(descriptors): os.close(fd)
 
-    def project_snapshot(self, sid, raw=""):
+    def project_snapshot(self, sid, raw="", allow_running=False):
         import zipfile
         session = self.get(sid)
-        if session["running"]: raise Failure(409, "请等待当前任务结束后同步项目")
+        if session["running"] and not allow_running: raise Failure(409, "请等待当前任务结束后同步项目")
         cwd = Path(self.workspace(session["cwd"]))
         requested = Path(raw) if raw else cwd
         target = requested if requested.is_absolute() else cwd/requested
+        if ".." not in target.parts and target in cwd.parents and any(target == r or r in target.parents for r in self.roots):
+            target = cwd
         if ".." in target.parts or not (target == cwd or cwd in target.parents):
             raise Failure(403, "只能同步当前会话的项目目录")
         self.open_file(sid, str(target), directory=True)
         relative_root = target.relative_to(cwd)
-        excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
+        excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".build", ".swiftpm", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
         archive = tempfile.TemporaryFile(mode="w+b")
         total, count = 0, 0
         queue = [relative_root]
@@ -722,7 +1256,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"name": "AGY", "version": 1, "roots": list(map(str, gateway.roots)),
                                           "defaultModel": gateway.default_model, "conversationScope": "gateway",
                                           "accountProfile": gateway.account_profile,
-                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "queue": True, "steering": gateway.review is not None}})
+                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "aiHybridBuilds": True, "queue": True, "steering": gateway.review is not None, "autoMode": True, "additionalDirs": True, "sandbox": True, "cliHistory": True, "customAgent": True, "incrementalSync": True, "defaultMode": True, "strictApproval": True, "mcpDeviceTools": True}})
+            if self.command == "GET" and path == "/v1/conversations":
+                try:
+                    limit = int(query.get("limit", ["50"])[0])
+                except (ValueError, TypeError, IndexError):
+                    raise Failure(400, "分页参数无效")
+                return self.respond(200, {"conversations": gateway.list_cli_conversations(query.get("q", [""])[0], limit)})
+            device_register = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/device", path)
+            device_poll = re.fullmatch(r"/v1/devices/([a-f0-9-]{36})/poll", path)
+            build_update = re.fullmatch(r"/v1/builds/([a-f0-9-]{36})", path)
+            try:
+                if device_register and self.command == "POST":
+                    return self.respond(200, gateway.hybrid.register(device_register[1],body))
+                if device_poll and self.command == "POST":
+                    return self.respond(200, gateway.hybrid.poll(device_poll[1], body))
+                if build_update and self.command == "POST":
+                    return self.respond(200, gateway.hybrid.update(build_update[1],body))
+            except HybridError as error:
+                raise Failure(409,str(error))
             if self.command == "GET" and path == "/v1/models":
                 models = gateway.models(refresh=query.get("refresh") == ["1"])
                 return self.respond(200, {"models": models, "families": catalog.families(models)})
@@ -747,7 +1299,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, gateway.list_files(listing[1], query.get("scope", ["workspace"])[0], query.get("path", [""])[0]))
             artifact = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/(files|snapshot)", path)
             if artifact and self.command == "GET":
-                stream, name, size = (gateway.project_snapshot(artifact[1], query.get("path", [""])[0]) if artifact[2] == "snapshot" else gateway.open_file(artifact[1], query.get("path", [""])[0]))
+                live_build = False
+                if artifact[2] == "snapshot" and query.get("build"):
+                    try:
+                        subtree = gateway.hybrid.authorize_snapshot(artifact[1], query["build"][0], query.get("lease",[""])[0])
+                        if Path(query.get("path",[""])[0] or ".") != Path(subtree): raise HybridError("Snapshot path differs from approved build project")
+                        live_build = True
+                    except HybridError as error: raise Failure(409,str(error))
+                stream, name, size = (gateway.project_snapshot(artifact[1], query.get("path", [""])[0],allow_running=live_build) if artifact[2] == "snapshot" else gateway.open_file(artifact[1], query.get("path", [""])[0]))
                 with stream:
                     self.send_response(200)
                     self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
@@ -768,15 +1327,22 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 sid, action = match.groups()
                 if self.command == "GET" and action == "events":
-                    return self.events(sid, parse_qs(parts.query))
+                    return self.events(sid, query)
                 if self.command == "GET" and action is None:
-                    return self.respond(200, gateway.get(sid))
+                    since_rev = self._parse_since_revision(query)
+                    s = gateway.refresh_live_transcript(sid)
+                    if since_rev is not None and s["revision"] == since_rev:
+                        self.send_response(304)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
+                    return self.respond(200, s)
                 if self.command == "POST" and action == "messages":
                     return self.respond(202, gateway.submit(sid, body))
                 if self.command == "POST" and action == "stop":
                     return self.respond(200, gateway.stop(sid))
                 if self.command == "PATCH" and action is None:
-                    if any(k in body for k in ("model", "baseModel", "effort", "approvalMode", "mode")):
+                    if any(k in body for k in ("model", "baseModel", "effort", "approvalMode", "mode", "cwd", "additionalDirs", "sandbox", "agent")):
                         return self.respond(200, gateway.configure(sid, body))
                     return self.respond(200, gateway.rename(sid, body.get("name")))
                 if self.command == "DELETE" and action is None:
@@ -791,10 +1357,23 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.respond(500, {"error": "服务器内部错误"})
 
+    @staticmethod
+    def _parse_since_revision(query):
+        if "since_revision" not in query:
+            return None
+        try:
+            value = int(query["since_revision"][0])
+        except (ValueError, TypeError, IndexError):
+            raise Failure(400, "修订号无效")
+        if value < 0:
+            raise Failure(400, "修订号无效")
+        return value
+
     def events(self, sid, query):
         # Bounded stream connections; clients reconnect with authoritative snapshots.
         gateway = self.server.gateway
-        s = gateway.get(sid)
+        since_rev = self._parse_since_revision(query)
+        s = gateway.refresh_live_transcript(sid)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -802,7 +1381,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        previous, deadline = -1, time.monotonic() + 25
+        previous = since_rev if since_rev is not None else -1
+        deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             if s["revision"] != previous:
                 self.wfile.write(("data: " + json.dumps(s, ensure_ascii=False) + "\n\n").encode())
@@ -811,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
             if not s["running"]:
                 break
             time.sleep(0.3)
-            s = gateway.get(sid)
+            s = gateway.refresh_live_transcript(sid)
 
     do_GET = do_POST = do_PATCH = do_DELETE = route
 
@@ -829,7 +1409,7 @@ def main():
     parser.add_argument("--port", default=8766, type=int)
     parser.add_argument("--data", default=str(Path.home() / ".local/share/agy-iphone"))
     parser.add_argument("--key-file", required=True)
-    parser.add_argument("--agy", default="/opt/pi-agent/agy-runtime/agy")
+    parser.add_argument("--agy", default=shutil.which("agy") or str(Path.home() / ".local/bin/agy"))
     parser.add_argument("--root", action="append", required=True)
     parser.add_argument("--default-model", default="")
     parser.add_argument("--profile-home", help="Dedicated CLI login home; never the normal shared login home")
@@ -848,6 +1428,7 @@ def main():
         for sid in list(gateway.active):
             gateway.stop(sid)
         server.server_close()
+        gateway.hybrid.close()
         if gateway.review: gateway.review.close()
         if gateway.review_directory: gateway.review_directory.cleanup()
 

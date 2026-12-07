@@ -96,6 +96,26 @@ import Foundation
         check(NativeMediaReferences.paths(svgToolPresented).first?.path == "/workspace/架构 图.svg", "Extract POSIX image path with spaces/Unicode from details[Path]")
         check(NativeMediaReferences.htmlDocument(language: "html", code: "<!doctype html><html><body><div>Hello</div></body></html>") != nil, "Recognize self-contained HTML preview blocks")
         check(NativeMediaReferences.htmlDocument(language: "swift", code: "let x = \"<html>\"") == nil, "Never treat non-HTML code blocks as HTML documents")
+        let mcpInspect = NativeConversationPresentation.toolBrief(name: "mcp_agy-connected-devices_connected_device_inspect", parameters: .object(["toolSummary": .string("Inspect devices")]))
+        check(mcpInspect.action == "本机设备探测" && mcpInspect.detail == "Inspect devices", "Human-readable MCP connected device inspect label")
+        let mcpCustom = NativeConversationPresentation.toolBrief(name: "mcp_github_list_pull_requests", parameters: .object(["Description": .string("List PRs")]))
+        check(mcpCustom.action == "MCP · list pull requests" && mcpCustom.detail == "List PRs", "Generic MCP tool label formatting")
+        let stepsBrief = NativeConversationPresentation.toolBrief(name: "update_steps", parameters: .object([:]))
+        check(stepsBrief.action == "更新步骤", "update_steps human-readable label")
+        let editMsg = AGYMessage(id: "diff-msg", role: "assistant", text: "已修改", tools: [
+            AGYTool(id: "1", name: "edit_file", state: "DONE", parameters: .object([
+                "path": .string("/home/ubuntu/test/AGY-iPhone/Sources/AGYApp.swift"),
+                "target": .string("let a = 1\nlet b = 2\nlet c = 3"),
+                "replacement": .string("let a = 1\nlet b = 20\nlet d = 4\nlet c = 3")
+            ]), output: "Edited file"),
+            AGYTool(id: "2", name: "edit_file", state: "DONE", parameters: .object([
+                "Path": .string("/home/ubuntu/test/AGY-iPhone/Sources/NativeCore.swift")
+            ]), output: "Made 1 replacement (+5/-2 lines).")
+        ], finalText: "已修改")
+        let diffStats = NativeConversationPresentation.fileDiffStats(from: editMsg.presented)
+        check(diffStats.count == 2, "Aggregate file diff stats per edited file")
+        check(diffStats[0].fileName == "AGYApp.swift" && diffStats[0].added == 2 && diffStats[0].removed == 1, "Trim common prefix/suffix and count changed lines case-insensitively")
+        check(diffStats[1].fileName == "NativeCore.swift" && diffStats[1].added == 5 && diffStats[1].removed == 2, "Fallback diff counts from toolOutput")
         print("Passed \(checks) conversation presentation and download link checks")
     }
 }

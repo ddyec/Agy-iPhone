@@ -228,31 +228,12 @@ struct NativeMarkdown: View {
                             .id(outputMode + language)
                     }
                 case .table(let rows):
-                    ScrollView(.horizontal) {
-                        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                            ForEach(Array(rows.enumerated()), id: \.offset) { row, cells in
-                                GridRow {
-                                    ForEach(Array(cells.enumerated()), id: \.offset) { column, cell in
-                                        NativeSelectableText(text: cell, style: row == 0 ? .headline : .callout)
-                                            .frame(width: tableWidth(rows, column: column), alignment: .leading)
-                                            .padding(10)
-                                            .background(row == 0 ? NativeTheme.accent.opacity(0.08) : Color(uiColor: .tertiarySystemFill))
-                                            .overlay(Rectangle().stroke(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5))
-                                    }
-                                }
-                            }
-                        }
-                    }.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)).reservesHorizontalSwipe()
+                    NativeMarkdownTable(rows: rows)
                 }
             }
             NativeFileLinks(text: text)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func tableWidth(_ rows: [[String]], column: Int) -> CGFloat {
-        let longest = rows.map { column < $0.count ? $0[column].count : 0 }.max() ?? 0
-        return CGFloat(min(240, max(110, longest * 10)))
     }
 
     private func parseSegments(_ value: String) -> [Segment] {
@@ -345,6 +326,106 @@ struct NativeMarkdown: View {
                 }
             }
         }
+    }
+}
+
+struct NativeMarkdownTable: View {
+    let rows: [[String]]
+
+    private var columnCount: Int {
+        rows.map(\.count).max() ?? 0
+    }
+
+    private var columnWidths: [CGFloat] {
+        guard columnCount > 0 else { return [] }
+        return (0..<columnCount).map { column in
+            let maxScore = rows.map { row -> CGFloat in
+                guard column < row.count else { return 0 }
+                return estimatedWidth(row[column])
+            }.max() ?? 0
+            return min(260, max(96, ceil(maxScore) + 24))
+        }
+    }
+
+    var body: some View {
+        let widths = columnWidths
+        if !rows.isEmpty && !widths.isEmpty {
+            ScrollView(.horizontal, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, cells in
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(0..<widths.count, id: \.self) { colIndex in
+                                let cell = colIndex < cells.count ? cells[colIndex] : ""
+                                tableCellText(cell, isHeader: rowIndex == 0)
+                                    .frame(width: widths[colIndex], alignment: .leading)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 9)
+
+                                if colIndex + 1 < widths.count {
+                                    Rectangle()
+                                        .fill(Color(uiColor: .separator).opacity(0.28))
+                                        .frame(width: 0.5)
+                                }
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(rowBackground(for: rowIndex))
+
+                        if rowIndex + 1 < rows.count {
+                            Rectangle()
+                                .fill(Color(uiColor: .separator).opacity(0.32))
+                                .frame(height: 0.5)
+                        }
+                    }
+                }
+            }
+            .background(Color(uiColor: .tertiarySystemFill).opacity(0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(NativeTheme.border, lineWidth: 0.75)
+            )
+            .reservesHorizontalSwipe()
+        }
+    }
+
+    private func rowBackground(for rowIndex: Int) -> Color {
+        if rowIndex == 0 { return NativeTheme.accent.opacity(0.11) }
+        return rowIndex.isMultiple(of: 2) ? Color(uiColor: .tertiarySystemFill).opacity(0.55) : Color.clear
+    }
+
+    private func tableCellText(_ raw: String, isHeader: Bool) -> some View {
+        let content: Text
+        if let parsed = try? AttributedString(
+            markdown: NativeDownloadLinks.normalizedMarkdown(raw),
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            content = Text(parsed)
+        } else {
+            content = Text(raw)
+        }
+        return content
+            .font(isHeader ? .footnote.weight(.semibold) : .footnote)
+            .foregroundStyle(isHeader ? .primary : .primary.opacity(0.92))
+            .multilineTextAlignment(.leading)
+            .lineSpacing(2)
+            .textSelection(.enabled)
+    }
+
+    private func estimatedWidth(_ raw: String) -> CGFloat {
+        let stripped = raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        var width: CGFloat = 0
+        for scalar in stripped.unicodeScalars {
+            if scalar.value >= 0x2E80 {
+                width += 15.5
+            } else {
+                width += 8.2
+            }
+        }
+        return width
     }
 }
 

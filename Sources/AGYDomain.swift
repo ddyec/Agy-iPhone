@@ -134,6 +134,7 @@ struct AGYMessage: Codable, Identifiable, Equatable {
         for tool in tools ?? [] {
             middle.append((Int(tool.id) ?? 0, ChatMessage(id: id + "-tool-" + tool.id, value: .object([
                 "role": .string("toolResult"), "toolName": .string(tool.name), "toolState": .string(tool.state), "details": tool.parameters,
+                "toolOutput": .string(tool.output),
                 "isError": .bool(tool.isError ?? false), "content": .string("```json\n" + tool.parameters.pretty + "\n```\n" + tool.output)]))))
         }
         for step in orderedSteps {

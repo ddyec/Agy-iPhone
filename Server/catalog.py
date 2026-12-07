@@ -37,4 +37,17 @@ def resolve(models, model, effort=None):
             return candidate["id"], base, candidate_effort
         if base == model and candidate_effort == (effort or ""):
             return candidate["id"], base, candidate_effort
+    if isinstance(model, str):
+        lowered = model.strip().casefold()
+        for candidate in models:
+            base, _, candidate_effort = split_model(candidate)
+            if candidate["name"].strip().casefold() == lowered and effort is None:
+                return candidate["id"], base, candidate_effort
+        family = next((f for f in families(models) if f["name"].strip().casefold() == lowered), None)
+        if family is not None:
+            target_effort = family["defaultEffort"] if effort is None else effort
+            for candidate in models:
+                base, _, candidate_effort = split_model(candidate)
+                if base == family["id"] and candidate_effort == target_effort:
+                    return candidate["id"], base, candidate_effort
     raise ValueError("模型或思考强度不可用，请刷新列表")

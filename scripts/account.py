@@ -23,7 +23,7 @@ args = parser.parse_args()
 if not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", args.name): parser.error("Use a short account label, not an email or a path")
 folder = Path(args.accounts).expanduser().resolve()/args.name
 home = folder/"home"
-identity = profiles.prepare(home)
+identity = profiles.prepare(home, roots=args.root)
 env = profiles.environment(home)
 if args.action == "create":
     print("Created isolated account profile:", args.name)

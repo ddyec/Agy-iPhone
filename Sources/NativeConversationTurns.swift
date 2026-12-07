@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct NativeConversationTurns: View {
     let turns: [NativeConversationTurn]
@@ -28,6 +29,10 @@ private struct NativeTurnTimeline: View {
 
     private var toolMessages: [ChatMessage] {
         executionSections.filter { $0.kind == .tools }.flatMap(\.messages)
+    }
+
+    private var fileChanges: [NativeFileDiffStat] {
+        NativeConversationPresentation.fileDiffStats(from: toolMessages)
     }
 
     private var surfacedToolSVGs: [String] {
@@ -72,6 +77,9 @@ private struct NativeTurnTimeline: View {
             }
             if let final = turn.conclusion {
                 NativeMessageRow(message: final).id(final.id)
+            }
+            if !turn.running && !fileChanges.isEmpty {
+                NativeEditedFilesCard(changes: fileChanges)
             }
             if !turn.running, turn.conclusion == nil, !turn.process.isEmpty {
                 Text("本轮未产生最终答复，可展开上方过程查看执行结果。")
@@ -313,6 +321,7 @@ private struct NativeToolActionRow: View {
     @State private var showDetail = false
 
     private var brief: NativeToolBrief { NativeConversationPresentation.toolBrief(message) }
+    private var diff: (added: Int, removed: Int, lines: [NativeDiffLine]) { NativeConversationPresentation.computeToolDiff(message) }
     private var failed: Bool { message.value["isError"].bool }
     private var active: Bool { ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string) }
 
@@ -341,6 +350,9 @@ private struct NativeToolActionRow: View {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 4)
+                    if diff.added > 0 || diff.removed > 0 {
+                        NativeDiffBadge(added: diff.added, removed: diff.removed)
+                    }
                     if failed {
                         Text("失败")
                             .font(.caption2.weight(.semibold))
@@ -359,6 +371,9 @@ private struct NativeToolActionRow: View {
             if showDetail {
                 Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 8) {
+                    if !diff.lines.isEmpty {
+                        NativeUnifiedDiffView(lines: diff.lines, maxHeight: 240)
+                    }
                     ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
                         if block["type"].string == "text" {
                             NativeMarkdown(text: block["text"].string, secondary: true)
@@ -445,5 +460,257 @@ private struct NativeSummaryCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(NativeTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+    }
+}
+
+private struct NativeDiffBadge: View {
+    let added: Int
+    let removed: Int
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if added > 0 {
+                Text("+\(added)")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+            if removed > 0 {
+                Text("-\(removed)")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+}
+
+private struct NativeEditedFilesCard: View {
+    let changes: [NativeFileDiffStat]
+    @State private var expanded: Bool
+    @State private var inspected: NativeFileDiffStat?
+
+    init(changes: [NativeFileDiffStat]) {
+        self.changes = changes
+        _expanded = State(initialValue: changes.count <= 6)
+    }
+
+    private var totalAdded: Int { changes.reduce(0) { $0 + $1.added } }
+    private var totalRemoved: Int { changes.reduce(0) { $0 + $1.removed } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NativeTheme.accent)
+                    Text("已修改 \(changes.count) 个文件")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    NativeDiffBadge(added: totalAdded, removed: totalRemoved)
+                    Spacer(minLength: 4)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                Divider().opacity(0.45)
+                VStack(spacing: 0) {
+                    ForEach(Array(changes.enumerated()), id: \.element.id) { index, stat in
+                        Button {
+                            inspected = stat
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.text")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 16)
+                                HStack(spacing: 5) {
+                                    Text(stat.fileName)
+                                        .font(.system(.footnote, design: .monospaced).weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if !stat.directory.isEmpty {
+                                        Text(stat.directory)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                if stat.added > 0 || stat.removed > 0 {
+                                    NativeDiffBadge(added: stat.added, removed: stat.removed)
+                                } else {
+                                    Text("已更新")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if index + 1 < changes.count {
+                            Divider().padding(.leading, 37).opacity(0.4)
+                        }
+                    }
+                }
+            }
+        }
+        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .sheet(item: $inspected) { stat in
+            NativeDiffSheet(stat: stat)
+        }
+    }
+}
+
+private struct NativeUnifiedDiffView: View {
+    let lines: [NativeDiffLine]
+    var maxHeight: CGFloat? = nil
+
+    var body: some View {
+        let content = ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(lines) { line in
+                    HStack(spacing: 6) {
+                        Text(String(line.kind))
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(prefixColor(for: line.kind))
+                            .frame(width: 12, alignment: .center)
+                        Text(line.text.isEmpty ? " " : line.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(textColor(for: line.kind))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(rowBackground(for: line.kind))
+                }
+            }
+            .frame(minWidth: 260, alignment: .leading)
+        }
+        .reservesHorizontalSwipe()
+
+        Group {
+            if let maxHeight {
+                ScrollView(.vertical, showsIndicators: true) {
+                    content
+                }
+                .frame(maxHeight: maxHeight)
+            } else {
+                content
+            }
+        }
+        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+    }
+
+    private func prefixColor(for kind: Character) -> Color {
+        switch kind {
+        case "+": return .green
+        case "-": return .red
+        default: return .secondary
+        }
+    }
+
+    private func textColor(for kind: Character) -> Color {
+        switch kind {
+        case "+": return .primary
+        case "-": return .primary
+        default: return .secondary
+        }
+    }
+
+    private func rowBackground(for kind: Character) -> Color {
+        switch kind {
+        case "+": return Color.green.opacity(0.14)
+        case "-": return Color.red.opacity(0.14)
+        default: return .clear
+        }
+    }
+}
+
+private struct NativeDiffSheet: View {
+    let stat: NativeFileDiffStat
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var rawDiffText: String {
+        stat.lines.map { "\($0.kind)\($0.text)" }.joined(separator: "\n")
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(stat.fileName)
+                                .font(.headline)
+                            Spacer()
+                            NativeDiffBadge(added: stat.added, removed: stat.removed)
+                        }
+                        Text(stat.path)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(13)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+
+                    if stat.lines.isEmpty {
+                        ContentUnavailableView(
+                            "暂无逐行 Diff",
+                            systemImage: "doc.text.magnifyingglass",
+                            description: Text("这条历史记录只保存了改动统计，未记录逐行补丁内容。")
+                        )
+                        .padding(.top, 28)
+                    } else {
+                        NativeUnifiedDiffView(lines: stat.lines)
+                    }
+                }
+                .padding(16)
+            }
+            .background(NativeTheme.canvas)
+            .navigationTitle("文件改动")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !stat.lines.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = rawDiffText
+                            copied = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copied = false
+                            }
+                        } label: {
+                            Label(copied ? "已复制" : "复制 Diff", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }

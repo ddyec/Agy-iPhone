@@ -11,10 +11,11 @@ import uuid
 
 
 class ApprovalBridge:
-    def __init__(self, path, changed, timeout=540, guidance=None):
+    def __init__(self, path, changed, timeout=540, guidance=None, pre_invocation=None):
         self.path = str(path)
         self.changed = changed
         self.guidance = guidance
+        self.pre_invocation = pre_invocation
         self.timeout = timeout
         self.lock = threading.RLock()
         self.tokens = {}
@@ -28,10 +29,16 @@ class ApprovalBridge:
                     if len(line) > 256 * 1024: raise ValueError()
                     value = json.loads(line)
                     if value.get("operation") == "steering":
+                        event_name = value.get("event", "")
                         with bridge.lock:
                             sid = bridge.tokens.get(value.get("token", ""))
-                            steps = bridge.guidance(sid) if sid is not None and bridge.guidance else []
-                        self.wfile.write(json.dumps({"injectSteps":steps},ensure_ascii=False).encode()+b"\n")
+                            steps = []
+                            if sid is not None:
+                                if event_name == "PreInvocation" and bridge.pre_invocation:
+                                    steps.extend(bridge.pre_invocation(sid))
+                                if bridge.guidance:
+                                    steps.extend(bridge.guidance(sid))
+                        self.wfile.write(json.dumps({"injectSteps": steps}, ensure_ascii=False).encode() + b"\n")
                         return
                     reply = bridge.wait(value.get("token", ""), value.get("payload", {}))
                 except Exception:

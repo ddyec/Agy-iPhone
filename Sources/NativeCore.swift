@@ -202,8 +202,35 @@ enum MarkdownBlock: Equatable {
         func flush() { if !paragraph.isEmpty { result.append(.text(paragraph.joined(separator: "\n"))); paragraph = [] } }
         func cells(_ line: String) -> [String] {
             var text = line.trimmingCharacters(in: .whitespaces)
-            if text.hasPrefix("|") { text.removeFirst() }; if text.hasSuffix("|") { text.removeLast() }
-            return text.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            if text.hasPrefix("|") { text.removeFirst() }
+            if text.hasSuffix("|") && !text.hasSuffix("\\|") { text.removeLast() }
+            var result: [String] = []
+            var current = ""
+            var escaped = false
+            for ch in text {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "|" {
+                    result.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            }
+            if escaped { current.append("\\") }
+            result.append(current.trimmingCharacters(in: .whitespaces))
+            return result
+        }
+        func isSeparatorRow(_ line: String) -> Bool {
+            guard line.contains("|") || line.contains("-") else { return false }
+            let cols = cells(line)
+            return !cols.isEmpty && cols.allSatisfy { col in
+                let stripped = col.trimmingCharacters(in: .whitespaces)
+                return !stripped.isEmpty && stripped.contains("-") && stripped.allSatisfy { "-: ".contains($0) }
+            }
         }
         while index < lines.count {
             let line = lines[index], trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -212,13 +239,21 @@ enum MarkdownBlock: Equatable {
                 else { code.append(line) }
             } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 flush(); fence = String(trimmed.prefix(3)); language = String(trimmed.dropFirst(3))
-            } else if index + 1 < lines.count, line.contains("|"), !cells(lines[index + 1]).isEmpty,
-                      cells(lines[index + 1]).allSatisfy({ $0.filter { $0 != ":" && $0 != " " }.count >= 3 && $0.allSatisfy { "-: ".contains($0) } }) {
-                flush(); var rows = [cells(line)]; index += 2
+            } else if index + 1 < lines.count, line.contains("|"), isSeparatorRow(lines[index + 1]) {
+                flush()
+                var rows = [cells(line)]
+                index += 2
                 while index < lines.count, lines[index].contains("|"), !lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
                     rows.append(cells(lines[index])); index += 1
                 }
-                result.append(.table(rows)); continue
+                let columnCount = rows.map(\.count).max() ?? 0
+                if columnCount > 0 {
+                    rows = rows.map { row in
+                        row.count < columnCount ? row + Array(repeating: "", count: columnCount - row.count) : row
+                    }
+                    result.append(.table(rows))
+                }
+                continue
             } else { paragraph.append(line) }
             index += 1
         }
