@@ -450,6 +450,7 @@ private struct AGYConversationScreen: View {
                     approvals: displayedSession?.approvals ?? [],
                     outputMode: outputMode,
                     error: store.error,
+                    sessionError: displayedSession?.error ?? "",
                     pendingSessionID: store.pending?.sessionID,
                     busy: store.busy,
                     onShowMore: {
@@ -1373,6 +1374,7 @@ private struct AGYConversationTranscript: View, Equatable {
     let approvals: [AGYApproval]
     let outputMode: String
     let error: String?
+    let sessionError: String
     let pendingSessionID: String?
     let busy: Bool
     let onShowMore: () -> Void
@@ -1392,6 +1394,7 @@ private struct AGYConversationTranscript: View, Equatable {
             && lhs.presentedTurns.count == rhs.presentedTurns.count
             && lhs.outputMode == rhs.outputMode
             && lhs.error == rhs.error
+            && lhs.sessionError == rhs.sessionError
             && lhs.pendingSessionID == rhs.pendingSessionID
             && lhs.busy == rhs.busy
     }
@@ -1478,7 +1481,7 @@ private struct AGYConversationTranscript: View, Equatable {
             if let issue = error {
                 AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: .red, uiColor: .systemRed)
             }
-            if let sessionError = selected?.error, !sessionError.isEmpty {
+            if !sessionError.isEmpty {
                 AGYStatusBanner(text: sessionError, icon: "exclamationmark.circle.fill", tint: .orange, uiColor: .systemOrange)
             }
 
