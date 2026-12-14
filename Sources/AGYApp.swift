@@ -18,7 +18,7 @@ private enum AGYRelativeTime {
     }
 }
 
-@MainActor private final class AGYDownloadCoordinator: ObservableObject {
+@MainActor final class AGYDownloadCoordinator: ObservableObject {
     @Published var file: PreviewDocument?
     @Published var downloading = false
     private weak var store: AGYStore?
