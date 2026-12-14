@@ -52,6 +52,9 @@ struct AGYDraftAttachment: Identifiable {
     private var streamTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var draftSaveTask: Task<Void, Never>?
+    private var streamFlushTask: Task<Void, Never>?
+    private var pendingStreamSnapshot: AGYSession?
+    private var lastStreamApplyTime: ContinuousClock.Instant?
     private var backgroundDeadline: Task<Void, Never>?
     private var backgroundID: UIBackgroundTaskIdentifier = .invalid
     private var epoch = UUID()
@@ -117,7 +120,7 @@ struct AGYDraftAttachment: Identifiable {
     func connect(_ credentials: AGYCredentials) async {
         epoch = UUID(); let token = epoch
         heartbeatTask?.cancel(); endBackgroundTime()
-        streamTask?.cancel(); api?.invalidate()
+        cancelStreaming(); api?.invalidate()
         let client = AGYAPI(credentials: credentials)
         api = client; busy = true; connection = "正在连接"; error = nil; connected = false
         defer { if epoch == token { busy = false } }
@@ -181,7 +184,7 @@ struct AGYDraftAttachment: Identifiable {
         }
         if enterConversation && chatPath != [id] { chatPath = [id] }
         selectionEpoch = UUID(); let token = selectionEpoch, account = epoch
-        streamTask?.cancel(); heartbeatTask?.cancel()
+        cancelStreaming(); heartbeatTask?.cancel()
         guard let api else { return }
         busy = true; error = nil
         if switching {
@@ -200,16 +203,20 @@ struct AGYDraftAttachment: Identifiable {
         }
         defer { if selectionEpoch == token { busy = false } }
         do {
-            let s: AGYSession = try await api.json("sessions/\(id)")
+            let fetched: AGYSession? = switching
+                ? try await api.json("sessions/\(id)")
+                : try await api.sessionSnapshot(id, sinceRevision: selected?.revision)
             guard token == selectionEpoch, epoch == account else { return }
-            selected = s; cwd = s.cwd; model = s.model; mode = s.mode
-            approvalMode = s.approvalMode ?? "legacy"
-            if !loadedDraft {
-                draft = cache.read(draftKey, as: String.self) ?? ""
-                references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []
+            if let s = fetched {
+                selected = s; cwd = s.cwd; model = s.model; mode = s.mode
+                approvalMode = s.approvalMode ?? "legacy"
+                if !loadedDraft {
+                    draft = cache.read(draftKey, as: String.self) ?? ""
+                    references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []
+                }
+                cache.write(s, key: "session-" + id)
+                reconcilePending(s)
             }
-            cache.write(s, key: "session-" + id)
-            reconcilePending(s)
             watch(id)
         } catch { if token == selectionEpoch { self.error = error.localizedDescription } }
     }
@@ -218,7 +225,7 @@ struct AGYDraftAttachment: Identifiable {
         guard selected != nil || busy || error != nil else { return }
         if selected != nil { saveDraft() }
         selectionEpoch = UUID()
-        streamTask?.cancel()
+        cancelStreaming()
         heartbeatTask?.cancel()
         endBackgroundTime()
         selected = nil
@@ -237,7 +244,7 @@ struct AGYDraftAttachment: Identifiable {
     func newConversation() {
         guard pending == nil else { error = "请先核对上一条发送结果。"; return }
         composer.dismissKeyboard()
-        saveDraft(); selectionEpoch = UUID(); streamTask?.cancel(); heartbeatTask?.cancel(); endBackgroundTime(); selected = nil; busy = false; error = nil; uploadProgress = ""; connection = "已就绪"
+        saveDraft(); selectionEpoch = UUID(); cancelStreaming(); heartbeatTask?.cancel(); endBackgroundTime(); selected = nil; busy = false; error = nil; uploadProgress = ""; connection = "已就绪"
         restoreConfiguration()
         draft = cache.read(draftKey, as: String.self) ?? ""
         attachmentContext = UUID(); attachments = []; references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []; importing = false
@@ -527,8 +534,31 @@ struct AGYDraftAttachment: Identifiable {
         do { let _: WireValue = try await api.json("sessions/\(s.id)", method: "DELETE"); if selected?.id == s.id { newConversation() }; await reload() }
         catch { self.error = error.localizedDescription }
     }
-    func watch(_ id: String) {
+    private func cancelStreaming() {
         streamTask?.cancel()
+        streamTask = nil
+        streamFlushTask?.cancel()
+        streamFlushTask = nil
+        pendingStreamSnapshot = nil
+        lastStreamApplyTime = nil
+    }
+
+    private func applyStreamSnapshot(_ snapshot: AGYSession, id: String, token: UUID, account: UUID) {
+        guard selected?.id == id, epoch == account, selectionEpoch == token else { return }
+        if let current = selected, snapshot.revision <= current.revision { return }
+        selected = snapshot
+        reconcilePending(snapshot)
+        if snapshot.running {
+            cache.writeThrottled(snapshot, key: "session-" + id, delay: 2.0)
+        } else {
+            cache.write(snapshot, key: "session-" + id)
+        }
+        connection = snapshot.approvals?.isEmpty == false ? "等待你审批" : snapshot.running ? "AGY 正在运行" : "已就绪"
+        lastStreamApplyTime = .now
+    }
+
+    func watch(_ id: String) {
+        cancelStreaming()
         guard let api, foreground || backgroundID != .invalid else { return }
         startHeartbeat(id)
         let token = selectionEpoch, account = epoch
@@ -538,12 +568,34 @@ struct AGYDraftAttachment: Identifiable {
                 guard let self, self.selected?.id == id, self.epoch == account, self.selectionEpoch == token else { return }
                 do {
                     self.connection = "正在同步"
-                    try await api.events(id) { [weak self] snapshot in
-                        guard let self, self.selected?.id == id, self.epoch == account, self.selectionEpoch == token,
-                              snapshot.revision >= (self.selected?.revision ?? 0) else { return }
-                        self.selected = snapshot; self.reconcilePending(snapshot)
-                        self.cache.write(snapshot, key: "session-" + id)
-                        self.connection = snapshot.approvals?.isEmpty == false ? "等待你审批" : snapshot.running ? "AGY 正在运行" : "已就绪"
+                    let sinceRev = self.selected?.revision
+                    try await api.events(id, sinceRevision: sinceRev) { [weak self] snapshot in
+                        guard let self, self.selected?.id == id, self.epoch == account, self.selectionEpoch == token else { return }
+                        if let current = self.selected, snapshot.revision <= current.revision { return }
+                        let urgent = !snapshot.running || (snapshot.approvals?.isEmpty == false) || self.lastStreamApplyTime == nil
+                        let elapsed = self.lastStreamApplyTime.map { $0.duration(to: .now) } ?? .seconds(1)
+                        if urgent || elapsed >= .milliseconds(90) {
+                            self.streamFlushTask?.cancel()
+                            self.pendingStreamSnapshot = nil
+                            self.applyStreamSnapshot(snapshot, id: id, token: token, account: account)
+                        } else {
+                            self.pendingStreamSnapshot = snapshot
+                            if self.streamFlushTask == nil || self.streamFlushTask?.isCancelled == true {
+                                self.streamFlushTask = Task { [weak self] in
+                                    try? await Task.sleep(for: .milliseconds(90))
+                                    guard !Task.isCancelled, let self, let pending = self.pendingStreamSnapshot else { return }
+                                    self.pendingStreamSnapshot = nil
+                                    self.streamFlushTask = nil
+                                    self.applyStreamSnapshot(pending, id: id, token: token, account: account)
+                                }
+                            }
+                        }
+                    }
+                    if let pending = self.pendingStreamSnapshot {
+                        self.streamFlushTask?.cancel()
+                        self.streamFlushTask = nil
+                        self.pendingStreamSnapshot = nil
+                        self.applyStreamSnapshot(pending, id: id, token: token, account: account)
                     }
                     failures = 0
                     if self.selected?.running != true { await self.reload(); return }
@@ -565,18 +617,23 @@ struct AGYDraftAttachment: Identifiable {
                 guard let self, self.epoch == account, self.selectionEpoch == selection, self.selected?.id == id,
                       AGYActivityRefreshPolicy.shouldSynchronize(foreground: self.foreground, hasBackgroundTime: self.backgroundID != .invalid, running: self.selected?.running == true) else { return }
                 do {
-                    let snapshot = try await api.sessionSnapshot(id)
-                    guard !Task.isCancelled, self.epoch == account, self.selectionEpoch == selection, self.selected?.id == id else { return }
-                    if snapshot.revision >= (self.selected?.revision ?? 0) {
-                        self.selected = snapshot; self.reconcilePending(snapshot)
-                        self.cache.write(snapshot, key: "session-" + id)
-                    }
-                    if !snapshot.running {
-                        if !self.foreground {
-                            try? await Task.sleep(for: .seconds(1))
-                            self.endBackgroundTime()
+                    if let snapshot = try await api.sessionSnapshot(id, sinceRevision: self.selected?.revision) {
+                        guard !Task.isCancelled, self.epoch == account, self.selectionEpoch == selection, self.selected?.id == id else { return }
+                        if snapshot.revision > (self.selected?.revision ?? -1) {
+                            self.selected = snapshot; self.reconcilePending(snapshot)
+                            if snapshot.running {
+                                self.cache.writeThrottled(snapshot, key: "session-" + id, delay: 2.0)
+                            } else {
+                                self.cache.write(snapshot, key: "session-" + id)
+                            }
                         }
-                        return
+                        if !snapshot.running {
+                            if !self.foreground {
+                                try? await Task.sleep(for: .seconds(1))
+                                self.endBackgroundTime()
+                            }
+                            return
+                        }
                     }
                 } catch {
                     if Task.isCancelled { return }
@@ -603,7 +660,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     private func suspendBackgroundSync() {
         guard !foreground else { endBackgroundTime(); return }
-        heartbeatTask?.cancel(); streamTask?.cancel(); liveActivity.pause()
+        heartbeatTask?.cancel(); cancelStreaming(); liveActivity.pause()
         connection = "后台保留最近状态"
         endBackgroundTime()
     }
@@ -611,6 +668,7 @@ struct AGYDraftAttachment: Identifiable {
         if phase == .inactive { beginBackgroundTime() }
         if phase == .background {
             saveDraft()
+            if let s = selected { cache.write(s, key: "session-" + s.id) }
             foreground = false
             if selected?.running == true, liveActivity.enabled {
                 beginBackgroundTime()
@@ -649,7 +707,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     func disconnect() {
         liveActivity.clear(); heartbeatTask?.cancel(); endBackgroundTime()
-        epoch = UUID(); selectionEpoch = UUID(); streamTask?.cancel(); api?.invalidate(); api = nil
+        epoch = UUID(); selectionEpoch = UUID(); cancelStreaming(); api?.invalidate(); api = nil
         SecureStore.delete("connection"); SecureStore.delete("pending-send"); pending = nil
         connected = false; busy = false; sessions = []; selected = nil; chatPath = []; draft = ""; saveDraft(); error = nil; connection = "尚未连接"
         attachmentContext = UUID(); attachments = []; references = []; importing = false; uploadProgress = ""; limits = nil; limitsLoading = false; modelsLoading = false

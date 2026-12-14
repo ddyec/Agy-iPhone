@@ -1283,37 +1283,29 @@ private struct AGYConversationTranscript: View, Equatable {
             && lhs.busy == rhs.busy
     }
 
-    private var presentedMessages: [ChatMessage] {
-        (selected?.messages ?? []).flatMap(\.presented)
-    }
-
-    private var presentedTurns: [NativeConversationTurn] {
-        NativeConversationPresentation.turns(presentedMessages, live: nil, running: selected?.running ?? false)
-    }
-
-    private var useEagerStack: Bool {
-        if outputMode == NativeOutputMode.original.rawValue {
-            return presentedMessages.count <= 120
-        }
-        return presentedTurns.count <= 60
-    }
-
     var body: some View {
-        if useEagerStack {
+        let messages = (selected?.messages ?? []).flatMap(\.presented)
+        let isOriginal = outputMode == NativeOutputMode.original.rawValue
+        let turns = isOriginal
+            ? []
+            : NativeConversationPresentation.turns(messages, live: nil, running: selected?.running ?? false)
+        let useEager = isOriginal ? messages.count <= 24 : turns.count <= 12
+
+        if useEager {
             VStack(alignment: .leading, spacing: 14) {
-                transcriptRows
+                transcriptRows(messages: messages, turns: turns, isOriginal: isOriginal)
             }
         } else {
             LazyVStack(alignment: .leading, spacing: 14) {
-                transcriptRows
+                transcriptRows(messages: messages, turns: turns, isOriginal: isOriginal)
             }
         }
     }
 
-    @ViewBuilder private var transcriptRows: some View {
-            if !presentedMessages.isEmpty {
-                if outputMode == NativeOutputMode.original.rawValue {
-                    ForEach(presentedMessages) { message in
+    @ViewBuilder private func transcriptRows(messages: [ChatMessage], turns: [NativeConversationTurn], isOriginal: Bool) -> some View {
+            if !messages.isEmpty {
+                if isOriginal {
+                    ForEach(messages) { message in
                         NativeMessageRow(
                             message: message,
                             streaming: message.id == selected?.messages?.last?.id && selected?.running == true
@@ -1321,7 +1313,7 @@ private struct AGYConversationTranscript: View, Equatable {
                     }
                 } else {
                     NativeConversationTurns(
-                        turns: presentedTurns,
+                        turns: turns,
                         mode: NativeOutputMode(rawValue: outputMode) ?? .steps
                     )
                 }

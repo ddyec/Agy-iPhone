@@ -174,6 +174,30 @@ struct NativeMessageRow: View {
     }
 }
 
+private final class NativeMarkdownBlockBox: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+}
+
+private final class NativeMarkdownCache {
+    static let shared = NativeMarkdownCache()
+    private let blockCache: NSCache<NSString, NativeMarkdownBlockBox> = {
+        let c = NSCache<NSString, NativeMarkdownBlockBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    func blocks(for text: String) -> [MarkdownBlock] {
+        let key = text as NSString
+        if let hit = blockCache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = MarkdownBlock.parse(text)
+        blockCache.setObject(NativeMarkdownBlockBox(parsed), forKey: key)
+        return parsed
+    }
+}
+
 struct NativeMarkdown: View {
     let text: String
     var secondary: Bool = false
@@ -199,7 +223,7 @@ struct NativeMarkdown: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(NativeMarkdownCache.shared.blocks(for: text).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let value):
                     let inlineSVGs = NativeMediaReferences.svgs(value)
