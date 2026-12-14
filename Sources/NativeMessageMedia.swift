@@ -5,19 +5,22 @@ struct NativeMessageMedia: View {
     var includeTextLinks = false
     @Environment(\.nativeWorkspace) private var cwd
     var body: some View {
+        let writtenSVGs = NativeMediaReferences.writtenSVG(message)
+        let imagePaths = NativeMediaReferences.paths(message).filter { $0.pathExtension.lowercased() != "svg" || writtenSVGs.isEmpty }
         ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
             if block["type"].string == "image" {
-                if let data = Data(base64Encoded: block["data"].string), !data.isEmpty {
-                    NativeMediaPreview(data: data)
+                let rawB64 = block["data"].string
+                if !rawB64.isEmpty {
+                    NativeMediaPreview(base64Data: rawB64)
                 } else if let url = URL(string: block["url"].string.isEmpty ? block["source"]["url"].string : block["url"].string), !url.absoluteString.isEmpty {
                     NativeMediaPreview(url: url)
                 }
             }
         }
-        ForEach(NativeMediaReferences.writtenSVG(message), id: \.self) { svg in
+        ForEach(writtenSVGs, id: \.self) { svg in
             NativeMediaPreview(svgMarkup: svg)
         }
-        ForEach(NativeMediaReferences.paths(message).filter { $0.pathExtension.lowercased() != "svg" || NativeMediaReferences.writtenSVG(message).isEmpty }, id: \.absoluteString) { url in
+        ForEach(imagePaths, id: \.absoluteString) { url in
             NativeMediaPreview(url: url)
         }
         if includeTextLinks {
@@ -25,7 +28,7 @@ struct NativeMessageMedia: View {
                 NativeMediaPreview(url: url)
             }
         }
-        if includeTextLinks || message.role == "toolResult", let svg = NativeMediaReferences.svg(message.text), !NativeMediaReferences.writtenSVG(message).contains(svg) {
+        if includeTextLinks || message.role == "toolResult", let svg = NativeMediaReferences.svg(message.text), !writtenSVGs.contains(svg) {
             NativeMediaPreview(svgMarkup: svg)
         }
     }

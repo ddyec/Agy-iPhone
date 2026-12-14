@@ -1,13 +1,70 @@
 import SwiftUI
 import UIKit
 
+private enum AGYRelativeTime {
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    static func format(_ timestamp: Double) -> String {
+        let delta = max(0, Date().timeIntervalSince1970 - timestamp)
+        if delta < 60 { return "刚刚" }
+        if delta < 3600 { return "\(Int(delta / 60)) 分钟前" }
+        if delta < 86_400 { return "\(Int(delta / 3600)) 小时前" }
+        if delta < 604_800 { return "\(Int(delta / 86_400)) 天前" }
+        return dateFormatter.string(from: Date(timeIntervalSince1970: timestamp))
+    }
+}
+
+@MainActor private final class AGYDownloadCoordinator: ObservableObject {
+    @Published var file: PreviewDocument?
+    @Published var downloading = false
+    private weak var store: AGYStore?
+    private(set) lazy var openURLAction: OpenURLAction = OpenURLAction { [weak self] url in
+        MainActor.assumeIsolated {
+            guard let self, let store = self.store, let api = store.api else { return .systemAction }
+            let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: store.cwd)
+            guard path != nil || NativeDownloadLinks.isExternalFile(url) else { return .systemAction }
+            guard !self.downloading else { return .handled }
+            let sid = store.selected?.id ?? ""
+            self.downloading = true
+            Task { @MainActor [weak self] in
+                defer { self?.downloading = false }
+                do {
+                    let target: URL
+                    if let path { target = try await api.download(path, sessionID: sid) }
+                    else { target = try await api.downloadExternal(url) }
+                    self?.file = PreviewDocument(url: target)
+                } catch {
+                    self?.store?.error = error.localizedDescription
+                }
+            }
+            return .handled
+        }
+    }
+
+    func bind(_ store: AGYStore) {
+        self.store = store
+    }
+}
+
 @main struct AGYApp: App {
     @StateObject private var store = AGYStore()
+    @StateObject private var downloader = AGYDownloadCoordinator()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            AGYRoot().environmentObject(store).tint(NativeTheme.accent)
-                .task { await store.restore() }
+            AGYRoot(downloader: downloader)
+                .environmentObject(store)
+                .environment(\.openURL, downloader.openURLAction)
+                .tint(NativeTheme.accent)
+                .onAppear { downloader.bind(store) }
+                .task {
+                    downloader.bind(store)
+                    await store.restore()
+                }
                 .onOpenURL { url in Task { await store.openActivity(url) } }
                 .onChange(of: phase) { _, value in store.scene(value) }
         }
@@ -15,9 +72,23 @@ import UIKit
 }
 
 struct AGYRoot: View {
+    @ObservedObject var downloader: AGYDownloadCoordinator
+    var body: some View {
+        AGYRootContent()
+            .sheet(item: $downloader.file) { NativeDownloadedFile(url: $0.url) }
+            .overlay {
+                if downloader.downloading {
+                    ProgressView("正在下载文件…")
+                        .padding(24)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .shadow(color: .black.opacity(0.08), radius: 14, y: 4)
+                }
+            }
+    }
+}
+
+private struct AGYRootContent: View {
     @EnvironmentObject private var store: AGYStore
-    @State private var file: PreviewDocument?
-    @State private var downloading = false
     var body: some View {
         Group {
             if store.connected {
@@ -32,34 +103,6 @@ struct AGYRoot: View {
         .environment(\.nativeMediaAPI, store.api)
         .environment(\.nativeWorkspace, store.cwd)
         .environment(\.nativeSessionID, store.selected?.id ?? "")
-        .environment(\.nativeMediaRunning, store.selected?.running ?? false)
-        .environment(\.openURL, OpenURLAction { url in
-            guard let api = store.api else { return .systemAction }
-            let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: store.cwd)
-            guard path != nil || NativeDownloadLinks.isExternalFile(url) else { return .systemAction }
-            guard !downloading else { return .handled }
-            let sid = store.selected?.id ?? ""
-            downloading = true
-            Task {
-                defer { downloading = false }
-                do {
-                    let target: URL
-                    if let path { target = try await api.download(path, sessionID: sid) }
-                    else { target = try await api.downloadExternal(url) }
-                    file = PreviewDocument(url: target)
-                } catch { store.error = error.localizedDescription }
-            }
-            return .handled
-        })
-        .sheet(item: $file) { NativeDownloadedFile(url: $0.url) }
-        .overlay {
-            if downloading {
-                ProgressView("正在下载文件…")
-                    .padding(24)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 14, y: 4)
-            }
-        }
     }
 }
 
@@ -349,6 +392,7 @@ private struct AGYConversationScreen: View {
     @State private var nearBottom = true
     @State private var jumpToLatest = 0
     @State private var composerFocused = false
+    @State private var lastAutoScrollAt: ContinuousClock.Instant?
 
     private var displayedSession: AGYSession? {
         store.selected?.id == sessionID ? store.selected : nil
@@ -381,7 +425,13 @@ private struct AGYConversationScreen: View {
             ScrollView {
                 AGYConversationTranscript(
                     sessionID: sessionID,
-                    selected: displayedSession,
+                    hasSelected: displayedSession != nil,
+                    revision: displayedSession?.revision ?? -1,
+                    running: displayedSession?.running == true,
+                    lastRawMessageID: displayedSession?.messages?.last?.id,
+                    presentedMessages: displayedSession != nil ? store.cachedPresentedMessages : [],
+                    presentedTurns: displayedSession != nil ? store.cachedTurns : [],
+                    approvals: displayedSession?.approvals ?? [],
                     outputMode: outputMode,
                     error: store.error,
                     pendingSessionID: store.pending?.sessionID,
@@ -403,9 +453,11 @@ private struct AGYConversationScreen: View {
             ))
             .onChange(of: scrollTrigger) { _, _ in
                 guard following && !userInteracting else { return }
-                DispatchQueue.main.async {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
+                let settled = displayedSession?.running != true
+                let elapsed = lastAutoScrollAt.map { $0.duration(to: .now) } ?? .seconds(1)
+                guard settled || elapsed >= .milliseconds(220) else { return }
+                lastAutoScrollAt = .now
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
             .onChange(of: jumpToLatest) { _, _ in
                 following = true
@@ -529,7 +581,7 @@ private struct NativeScrollTrackingModifier: ViewModifier {
 
 private struct NativeInteractivePopConfigurator: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ uiView: Probe, context: Context) { uiView.enableInteractivePop() }
+    func updateUIView(_ uiView: Probe, context: Context) {}
 
     final class Probe: UIView {
         override func didMoveToWindow() {
@@ -668,7 +720,7 @@ private struct AGYComposerDock: View {
                     HStack(spacing: 8) {
                         ForEach(store.attachments) { item in
                             HStack(spacing: 8) {
-                                if item.imported.mime.hasPrefix("image/"), let image = UIImage(data: item.imported.data) {
+                                if let image = item.thumbnail {
                                     Image(uiImage: image).resizable().scaledToFill().frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 } else {
                                     Image(systemName: "doc.fill").foregroundStyle(NativeTheme.accent).frame(width: 28)
@@ -1203,7 +1255,7 @@ private struct AGYHomeContent: View, Equatable {
                                         HStack(spacing: 5) {
                                             Text(URL(fileURLWithPath: session.cwd).lastPathComponent)
                                             Text("·")
-                                            Text(Date(timeIntervalSince1970: session.modified), style: .relative)
+                                            Text(AGYRelativeTime.format(session.modified))
                                         }
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -1266,7 +1318,13 @@ private struct AGYHomeContent: View, Equatable {
 
 private struct AGYConversationTranscript: View, Equatable {
     let sessionID: String
-    let selected: AGYSession?
+    let hasSelected: Bool
+    let revision: Int
+    let running: Bool
+    let lastRawMessageID: String?
+    let presentedMessages: [ChatMessage]
+    let presentedTurns: [NativeConversationTurn]
+    let approvals: [AGYApproval]
     let outputMode: String
     let error: String?
     let pendingSessionID: String?
@@ -1276,7 +1334,13 @@ private struct AGYConversationTranscript: View, Equatable {
 
     static func == (lhs: AGYConversationTranscript, rhs: AGYConversationTranscript) -> Bool {
         lhs.sessionID == rhs.sessionID
-            && lhs.selected == rhs.selected
+            && lhs.hasSelected == rhs.hasSelected
+            && lhs.revision == rhs.revision
+            && lhs.running == rhs.running
+            && lhs.approvals.count == rhs.approvals.count
+            && lhs.approvals.first?.id == rhs.approvals.first?.id
+            && lhs.presentedMessages.count == rhs.presentedMessages.count
+            && lhs.presentedTurns.count == rhs.presentedTurns.count
             && lhs.outputMode == rhs.outputMode
             && lhs.error == rhs.error
             && lhs.pendingSessionID == rhs.pendingSessionID
@@ -1284,44 +1348,41 @@ private struct AGYConversationTranscript: View, Equatable {
     }
 
     var body: some View {
-        let messages = (selected?.messages ?? []).flatMap(\.presented)
         let isOriginal = outputMode == NativeOutputMode.original.rawValue
-        let turns = isOriginal
-            ? []
-            : NativeConversationPresentation.turns(messages, live: nil, running: selected?.running ?? false)
-        let useEager = isOriginal ? messages.count <= 24 : turns.count <= 12
+        let useEager = isOriginal ? presentedMessages.count <= 20 : presentedTurns.count <= 10
 
         if useEager {
             VStack(alignment: .leading, spacing: 14) {
-                transcriptRows(messages: messages, turns: turns, isOriginal: isOriginal)
+                transcriptRows(isOriginal: isOriginal)
             }
         } else {
             LazyVStack(alignment: .leading, spacing: 14) {
-                transcriptRows(messages: messages, turns: turns, isOriginal: isOriginal)
+                transcriptRows(isOriginal: isOriginal)
             }
         }
     }
 
-    @ViewBuilder private func transcriptRows(messages: [ChatMessage], turns: [NativeConversationTurn], isOriginal: Bool) -> some View {
-            if !messages.isEmpty {
+    @ViewBuilder private func transcriptRows(isOriginal: Bool) -> some View {
+            if !presentedMessages.isEmpty {
                 if isOriginal {
-                    ForEach(messages) { message in
+                    ForEach(presentedMessages) { message in
                         NativeMessageRow(
                             message: message,
-                            streaming: message.id == selected?.messages?.last?.id && selected?.running == true
+                            streaming: message.id == lastRawMessageID && running
                         )
+                        .equatable()
                     }
                 } else {
                     NativeConversationTurns(
-                        turns: turns,
+                        turns: presentedTurns,
                         mode: NativeOutputMode(rawValue: outputMode) ?? .steps
                     )
                 }
-            } else if selected?.approvals?.isEmpty != false {
-                if busy || (selected == nil && error == nil) {
+            } else if approvals.isEmpty {
+                if busy || (!hasSelected && error == nil) {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text(selected?.id == sessionID ? "正在发送消息…" : "正在加载对话…")
+                        Text(hasSelected ? "正在发送消息…" : "正在加载对话…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -1329,7 +1390,7 @@ private struct AGYConversationTranscript: View, Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
-                } else if selected != nil {
+                } else if hasSelected {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("还没有消息")
                             .font(.subheadline.weight(.semibold))
@@ -1345,11 +1406,11 @@ private struct AGYConversationTranscript: View, Equatable {
                 }
             }
 
-            ForEach(selected?.approvals ?? []) { request in
+            ForEach(approvals) { request in
                 AGYApprovalCard(request: request)
             }
 
-            if selected?.running == true && outputMode == NativeOutputMode.original.rawValue {
+            if running && isOriginal {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("AGY 正在工作…").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
@@ -1564,22 +1625,25 @@ struct AGYHistory: View {
     @State private var newName = ""
     @State private var deleting: AGYSession?
 
+    private static let isoFormatter = ISO8601DateFormatter()
+
     private var filtered: [AGYSession] {
         store.sessions.filter { search.isEmpty || $0.name.localizedStandardContains(search) || $0.cwd.localizedStandardContains(search) }
     }
     private var groups: [NativeSessionHistory.Group] {
-        let formatter = ISO8601DateFormatter()
-        let rows = filtered.map { PiSession(id: $0.id, cwd: $0.cwd, name: $0.name, firstMessage: nil, modified: formatter.string(from: Date(timeIntervalSince1970: $0.modified)), relation: nil) }
+        let rows = filtered.map { PiSession(id: $0.id, cwd: $0.cwd, name: $0.name, firstMessage: nil, modified: Self.isoFormatter.string(from: Date(timeIntervalSince1970: $0.modified)), relation: nil) }
         return NativeSessionHistory.groups(rows)
     }
 
     var body: some View {
+        let list = filtered
+        let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
         NavigationStack {
             List {
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.sessions) { entry in
-                            if let s = filtered.first(where: { $0.id == entry.id }) {
+                            if let s = byID[entry.id] {
                                 Button {
                                     store.tab = 0
                                     Task { await store.select(s.id) }
@@ -1601,7 +1665,7 @@ struct AGYHistory: View {
                                                     .font(.caption2)
                                                 Text(URL(fileURLWithPath: s.cwd).lastPathComponent)
                                                 Text("·")
-                                                Text(Date(timeIntervalSince1970: s.modified), style: .relative)
+                                                Text(AGYRelativeTime.format(s.modified))
                                             }
                                             .font(.caption)
                                             .foregroundStyle(.secondary)

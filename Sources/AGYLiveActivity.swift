@@ -18,6 +18,8 @@ import Foundation
     private var worker: Task<Void, Never>?
     private var monitors: [String: Task<Void, Never>] = [:]
     private var dismissed = Set(UserDefaults.standard.stringArray(forKey: "dismissedLiveTasks") ?? [])
+    private var lastPushedKey = ""
+    private var lastPushedAt: ContinuousClock.Instant?
     init() {
         enabled = UserDefaults.standard.object(forKey: "liveActivityEnabled") as? Bool ?? true
         previews = UserDefaults.standard.bool(forKey: "liveActivityPreviews")
@@ -43,8 +45,16 @@ import Foundation
                     self.needsClear = false
                     await self.apply(.clear)
                 }
-                // Coalesce streamed tokens; ActivityKit only needs a short progress sample.
-                try? await Task.sleep(for: .milliseconds(600))
+                // Coalesce streamed tokens; ActivityKit spawns WidgetExtension XPC on every push.
+                let isUrgent: Bool
+                if case .session(let s, _, _, _) = self.pending {
+                    isUrgent = !s.running || (s.approvals?.isEmpty == false) || !s.error.isEmpty
+                } else {
+                    isUrgent = true
+                }
+                if !isUrgent {
+                    try? await Task.sleep(for: .milliseconds(2500))
+                }
                 guard let latest = self.pending else { continue }
                 self.pending = nil
                 await self.apply(latest)
@@ -110,8 +120,19 @@ import Foundation
                                                 previews: previews, startedAt: start, now: Date())
             let content = ActivityContent(state: state, staleDate: session.running ? Date().addingTimeInterval(AGYActivityRefreshPolicy.staleInterval) : nil)
             if let matching {
-                if session.running { await matching.update(content) }
-                else { await matching.end(content, dismissalPolicy: .after(Date().addingTimeInterval(90))) }
+                if session.running {
+                    let dedupKey = "\(session.id)|\(session.running)|\(session.approvals?.count ?? 0)|\(state.phase)|\(state.detail)"
+                    let recent = lastPushedAt.map { $0.duration(to: .now) < .seconds(15) } ?? false
+                    if dedupKey != lastPushedKey || !recent {
+                        lastPushedKey = dedupKey
+                        lastPushedAt = .now
+                        await matching.update(content)
+                    }
+                } else {
+                    lastPushedKey = ""
+                    lastPushedAt = nil
+                    await matching.end(content, dismissalPolicy: .after(Date().addingTimeInterval(90)))
+                }
             } else if session.running, foreground, available {
                 for activity in Activity<AGYActivityAttributes>.activities { await activity.end(nil, dismissalPolicy: .immediate) }
                 do {

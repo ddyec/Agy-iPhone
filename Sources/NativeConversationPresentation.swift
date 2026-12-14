@@ -8,12 +8,23 @@ enum NativeOutputMode: String, CaseIterable, Identifiable {
     }
 }
 
-struct NativeConversationTurn: Identifiable {
+struct NativeConversationTurn: Identifiable, Equatable {
     let id: String
     var user: ChatMessage?
     var process: [ChatMessage]
     var conclusion: ChatMessage?
     var running: Bool
+    var sections: [NativeProcessSection] = []
+    var thinkingMessages: [ChatMessage] = []
+    var executionSections: [NativeProcessSection] = []
+    var toolMessages: [ChatMessage] = []
+    var fileChanges: [NativeFileDiffStat] = []
+    var surfacedToolSVGs: [String] = []
+    var fingerprint: Int = 0
+
+    static func == (lhs: NativeConversationTurn, rhs: NativeConversationTurn) -> Bool {
+        lhs.id == rhs.id && lhs.running == rhs.running && lhs.fingerprint == rhs.fingerprint
+    }
 }
 
 struct NativeToolBrief: Equatable {
@@ -48,7 +59,64 @@ enum NativeConversationPresentation {
                !last.content.contains(where: { $0["type"].string == "toolCall" }) {
                 finalMessage = process.removeLast()
             }
-            return NativeConversationTurn(id: group.first!.id, user: user, process: process, conclusion: finalMessage, running: active)
+            let sec = sections(process)
+            let thinking = sec.filter { $0.kind == .thinking }.flatMap(\.messages)
+            let exec = sec.filter { $0.kind != .thinking }
+            let tools = exec.filter { $0.kind == .tools }.flatMap(\.messages)
+            let diffs = active ? [] : fileDiffStats(from: tools)
+            let svgs: [String]
+            if active || tools.isEmpty {
+                svgs = []
+            } else {
+                let conclusionText = finalMessage?.text ?? ""
+                if conclusionText.lowercased().contains(".svg") {
+                    svgs = []
+                } else {
+                    var seen = Set(NativeMediaReferences.svgs(conclusionText))
+                    var found: [String] = []
+                    for msg in tools {
+                        for svg in NativeMediaReferences.writtenSVG(msg) where seen.insert(svg).inserted {
+                            found.append(svg)
+                        }
+                    }
+                    svgs = found
+                }
+            }
+            var hasher = Hasher()
+            hasher.combine(group.first!.id)
+            hasher.combine(active)
+            hasher.combine(user?.id)
+            hasher.combine(user?.text.utf8.count ?? 0)
+            hasher.combine(process.count)
+            for item in process {
+                hasher.combine(item.id)
+                hasher.combine(item.value["toolState"].string)
+                hasher.combine(item.value["isError"].bool)
+                hasher.combine(item.value["toolOutput"].string.utf8.count)
+                hasher.combine(item.text.utf8.count)
+                if active {
+                    hasher.combine(item.text.suffix(24))
+                }
+            }
+            hasher.combine(finalMessage?.id)
+            hasher.combine(finalMessage?.text.utf8.count ?? 0)
+            if let tail = finalMessage?.text.suffix(24) {
+                hasher.combine(tail)
+            }
+            return NativeConversationTurn(
+                id: group.first!.id,
+                user: user,
+                process: process,
+                conclusion: finalMessage,
+                running: active,
+                sections: sec,
+                thinkingMessages: thinking,
+                executionSections: exec,
+                toolMessages: tools,
+                fileChanges: diffs,
+                surfacedToolSVGs: svgs,
+                fingerprint: hasher.finalize()
+            )
         }
     }
 
@@ -80,41 +148,43 @@ enum NativeConversationPresentation {
         return toolBrief(name: message.value["toolName"].string, parameters: message.value["details"])
     }
 
+    private static let actionLabels: [String: (String, String)] = [
+        "read": ("读取", "doc.text"),
+        "read_file": ("读取", "doc.text"),
+        "view_file": ("读取", "doc.text"),
+        "write": ("写入", "square.and.pencil"),
+        "write_file": ("写入", "square.and.pencil"),
+        "write_to_file": ("写入", "square.and.pencil"),
+        "edit": ("修改", "pencil.line"),
+        "edit_file": ("修改", "pencil.line"),
+        "replace_file_content": ("修改", "pencil.line"),
+        "multi_replace_file_content": ("修改", "pencil.line"),
+        "bash": ("命令", "terminal"),
+        "run_command": ("命令", "terminal"),
+        "grep": ("搜索内容", "doc.text.magnifyingglass"),
+        "grep_search": ("搜索内容", "doc.text.magnifyingglass"),
+        "find": ("查找文件", "folder.badge.questionmark"),
+        "find_by_name": ("查找文件", "folder.badge.questionmark"),
+        "list_dir": ("浏览目录", "folder"),
+        "search_web": ("网页搜索", "globe"),
+        "read_url_content": ("读取网页", "globe"),
+        "invoke_subagent": ("子智能体", "person.2"),
+        "define_subagent": ("定义子智能体", "person.badge.plus"),
+        "manage_subagents": ("管理子智能体", "person.2"),
+        "send_message": ("发送协作消息", "paperplane"),
+        "manage_task": ("后台任务", "clock.arrow.circlepath"),
+        "schedule": ("定时任务", "timer"),
+        "ask_question": ("向你提问", "questionmark.bubble"),
+        "run_workflow": ("运行工作流", "flowchart"),
+        "swarm": ("协作编队", "person.3"),
+        "update_steps": ("更新步骤", "checklist"),
+        "mcp_agy-connected-devices_connected_device_inspect": ("本机设备探测", "laptopcomputer"),
+        "mcp_agy-connected-devices_connected_device_build": ("本机构建执行", "hammer.fill")
+    ]
+    private static let whitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
     static func toolBrief(name rawName: String, parameters: WireValue) -> NativeToolBrief {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let actionLabels: [String: (String, String)] = [
-            "read": ("读取", "doc.text"),
-            "read_file": ("读取", "doc.text"),
-            "view_file": ("读取", "doc.text"),
-            "write": ("写入", "square.and.pencil"),
-            "write_file": ("写入", "square.and.pencil"),
-            "write_to_file": ("写入", "square.and.pencil"),
-            "edit": ("修改", "pencil.line"),
-            "edit_file": ("修改", "pencil.line"),
-            "replace_file_content": ("修改", "pencil.line"),
-            "multi_replace_file_content": ("修改", "pencil.line"),
-            "bash": ("命令", "terminal"),
-            "run_command": ("命令", "terminal"),
-            "grep": ("搜索内容", "doc.text.magnifyingglass"),
-            "grep_search": ("搜索内容", "doc.text.magnifyingglass"),
-            "find": ("查找文件", "folder.badge.questionmark"),
-            "find_by_name": ("查找文件", "folder.badge.questionmark"),
-            "list_dir": ("浏览目录", "folder"),
-            "search_web": ("网页搜索", "globe"),
-            "read_url_content": ("读取网页", "globe"),
-            "invoke_subagent": ("子智能体", "person.2"),
-            "define_subagent": ("定义子智能体", "person.badge.plus"),
-            "manage_subagents": ("管理子智能体", "person.2"),
-            "send_message": ("发送协作消息", "paperplane"),
-            "manage_task": ("后台任务", "clock.arrow.circlepath"),
-            "schedule": ("定时任务", "timer"),
-            "ask_question": ("向你提问", "questionmark.bubble"),
-            "run_workflow": ("运行工作流", "flowchart"),
-            "swarm": ("协作编队", "person.3"),
-            "update_steps": ("更新步骤", "checklist"),
-            "mcp_agy-connected-devices_connected_device_inspect": ("本机设备探测", "laptopcomputer"),
-            "mcp_agy-connected-devices_connected_device_build": ("本机构建执行", "hammer.fill")
-        ]
         let (action, icon): (String, String)
         if let mapped = actionLabels[name] {
             (action, icon) = mapped
@@ -221,7 +291,8 @@ enum NativeConversationPresentation {
             let rest = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
             if !rest.isEmpty { line = rest }
         }
-        line = line.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let range = NSRange(line.startIndex..., in: line)
+        line = whitespaceRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
         return truncate(line, limit)
     }
 
@@ -272,6 +343,8 @@ extension NativeConversationPresentation {
         if case .string(let s) = val { return s }
         return nil
     }
+
+    private static let diffSummaryRegex = try! NSRegularExpression(pattern: #"\(\+(\d+)/-(\d+)\s+lines?\)"#)
 
     static func computeToolDiff(_ message: ChatMessage) -> (added: Int, removed: Int, lines: [NativeDiffLine]) {
         let name: String
@@ -359,14 +432,12 @@ extension NativeConversationPresentation {
         }
 
         let output = message.value["toolOutput"].string
-        if added == 0 && removed == 0 && !output.isEmpty {
-            if let regex = try? NSRegularExpression(pattern: #"\(\+(\d+)/-(\d+)\s+lines?\)"#) {
-                let ns = output as NSString
-                let matches = regex.matches(in: output, range: NSRange(location: 0, length: ns.length))
-                for m in matches where m.numberOfRanges >= 3 {
-                    if let a = Int(ns.substring(with: m.range(at: 1))) { added += a }
-                    if let r = Int(ns.substring(with: m.range(at: 2))) { removed += r }
-                }
+        if added == 0 && removed == 0 && !output.isEmpty && output.contains("(+") {
+            let ns = output as NSString
+            let matches = diffSummaryRegex.matches(in: output, range: NSRange(location: 0, length: ns.length))
+            for m in matches where m.numberOfRanges >= 3 {
+                if let a = Int(ns.substring(with: m.range(at: 1))) { added += a }
+                if let r = Int(ns.substring(with: m.range(at: 2))) { removed += r }
             }
         }
 
@@ -439,7 +510,7 @@ extension NativeConversationPresentation {
     }
 }
 
-struct NativeProcessSection: Identifiable {
+struct NativeProcessSection: Identifiable, Equatable {
     enum Kind: Equatable { case thinking, summary, tools, guidance }
     let id: String
     let kind: Kind

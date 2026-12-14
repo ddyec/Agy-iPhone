@@ -17,15 +17,30 @@ extension EnvironmentValues {
     }
 }
 
+private final class NativeMediaImageCache {
+    static let shared = NativeMediaImageCache()
+    let images: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 64
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+    func get(_ key: String) -> UIImage? { images.object(forKey: key as NSString) }
+    func set(_ image: UIImage, forKey key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        images.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+}
+
 @MainActor struct NativeMediaPreview: View {
     var data: Data? = nil
+    var base64Data: String? = nil
     var url: URL? = nil
     var svgMarkup: String? = nil
 
     @Environment(\.nativeMediaAPI) private var api
     @Environment(\.nativeWorkspace) private var cwd
     @Environment(\.nativeSessionID) private var sessionID
-    @Environment(\.nativeMediaRunning) private var running
     @Environment(\.openURL) private var openURL
 
     @State private var image: UIImage?
@@ -35,8 +50,10 @@ extension EnvironmentValues {
     @State private var fullScreen = false
 
     private var key: String {
-        if let svgMarkup { return "svg:" + String(svgMarkup.hashValue) }
-        return url?.absoluteString ?? String(data?.hashValue ?? 0)
+        if let svgMarkup { return "svg:\(svgMarkup.utf8.count):\(svgMarkup.hashValue)" }
+        if let url { return "url:" + url.absoluteString }
+        if let base64Data { return "b64:\(base64Data.utf8.count):\(base64Data.prefix(32))" }
+        return "data:\(data?.count ?? 0):\(data?.hashValue ?? 0)"
     }
 
     var body: some View {
@@ -97,7 +114,7 @@ extension EnvironmentValues {
                 .buttonStyle(.plain)
             }
         }
-        .task(id: key + (running ? "-running" : "-settled")) { await load() }
+        .task(id: key) { await load() }
         .fullScreenCover(isPresented: $fullScreen) {
             if let image {
                 NativeFullScreenImageViewer(image: image) { fullScreen = false }
@@ -108,15 +125,26 @@ extension EnvironmentValues {
     }
 
     private func load() async {
+        let cacheKey = key
+        if let cached = NativeMediaImageCache.shared.get(cacheKey) {
+            image = cached
+            if let svgMarkup { resolvedSVG = svgMarkup }
+            failed = false
+            return
+        }
+
         if let svgMarkup {
-            let bytes = Data(svgMarkup.utf8)
             resolvedSVG = svgMarkup
-            if let svg = NativeSVGDocument.parse(bytes) {
-                let raster = svg.rasterize(scale: 2)
-                image = (raster.size.width > 0 && raster.size.height > 0) ? raster : nil
-            } else {
-                image = nil
+            let raster = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                let bytes = Data(svgMarkup.utf8)
+                guard let svg = NativeSVGDocument.parse(bytes) else { return nil }
+                let img = svg.rasterize(scale: 2)
+                return (img.size.width > 0 && img.size.height > 0) ? img : nil
+            }.value
+            if let raster {
+                NativeMediaImageCache.shared.set(raster, forKey: cacheKey)
             }
+            image = raster
             failed = false
             return
         }
@@ -125,6 +153,9 @@ extension EnvironmentValues {
         defer { loading = false }
         do {
             var bytes = data
+            if bytes == nil, let b64 = base64Data {
+                bytes = await Task.detached(priority: .userInitiated) { Data(base64Encoded: b64) }.value
+            }
             if let url, let api {
                 let file: URL
                 if let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: cwd) {
@@ -134,18 +165,21 @@ extension EnvironmentValues {
                 }
                 let values = try file.resourceValues(forKeys: [.fileSizeKey])
                 guard (values.fileSize ?? 0) <= 25 * 1024 * 1024 else { throw AttachmentImportError.tooLarge }
-                bytes = try Data(contentsOf: file)
+                bytes = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
             }
             guard let bytes, bytes.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
 
             if let rawText = String(data: bytes, encoding: .utf8), let extractedSVG = NativeMediaReferences.svg(rawText) {
                 resolvedSVG = extractedSVG
-                if let svg = NativeSVGDocument.parse(Data(extractedSVG.utf8)) {
-                    let raster = svg.rasterize(scale: 2)
-                    image = (raster.size.width > 0 && raster.size.height > 0) ? raster : nil
-                } else {
-                    image = nil
+                let raster = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    guard let svg = NativeSVGDocument.parse(Data(extractedSVG.utf8)) else { return nil }
+                    let img = svg.rasterize(scale: 2)
+                    return (img.size.width > 0 && img.size.height > 0) ? img : nil
+                }.value
+                if let raster {
+                    NativeMediaImageCache.shared.set(raster, forKey: cacheKey)
                 }
+                image = raster
                 failed = false
                 return
             }
@@ -156,11 +190,14 @@ extension EnvironmentValues {
                       let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                           kCGImageSourceCreateThumbnailFromImageAlways: true,
                           kCGImageSourceCreateThumbnailWithTransform: true,
-                          kCGImageSourceThumbnailMaxPixelSize: 2400
+                          kCGImageSourceThumbnailMaxPixelSize: 2048
                       ] as CFDictionary) else { return nil }
                 return UIImage(cgImage: cg)
             }.value
             try Task.checkCancellation()
+            if let rendered {
+                NativeMediaImageCache.shared.set(rendered, forKey: cacheKey)
+            }
             image = rendered
             failed = rendered == nil
         } catch is CancellationError {

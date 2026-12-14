@@ -83,7 +83,8 @@ struct AGYLimitBucket: Decodable, Identifiable {
     var remaining_fraction: Double?
     var reset_time: String?
     var window: String?
-    var reset: Date? { reset_time.flatMap { ISO8601DateFormatter().date(from: $0) } }
+    private static let isoFormatter = ISO8601DateFormatter()
+    var reset: Date? { reset_time.flatMap { Self.isoFormatter.date(from: $0) } }
     var title: String { window == "5h" ? "5 小时额度" : window == "weekly" ? "每周额度" : name }
 }
 struct AGYTool: Codable, Identifiable, Equatable {
@@ -132,10 +133,12 @@ struct AGYMessage: Codable, Identifiable, Equatable {
                 "role": .string("user"), "presentationKind": .string("guidance"), "content": .string(item.text)]))))
         }
         for tool in tools ?? [] {
+            // Keep tool parameters raw in `details` and format pretty JSON lazily
+            // only when the user expands a tool row, avoiding O(N) JSONEncoder runs per frame.
             middle.append((Int(tool.id) ?? 0, ChatMessage(id: id + "-tool-" + tool.id, value: .object([
                 "role": .string("toolResult"), "toolName": .string(tool.name), "toolState": .string(tool.state), "details": tool.parameters,
                 "toolOutput": .string(tool.output),
-                "isError": .bool(tool.isError ?? false), "content": .string("```json\n" + tool.parameters.pretty + "\n```\n" + tool.output)]))))
+                "isError": .bool(tool.isError ?? false), "content": .string(tool.output)]))))
         }
         for step in orderedSteps {
             if let thinking = step.thinking, !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

@@ -5,53 +5,31 @@ struct NativeConversationTurns: View {
     let turns: [NativeConversationTurn]
     let mode: NativeOutputMode
     var body: some View {
-        ForEach(turns) { turn in NativeTurnTimeline(turn: turn, mode: mode) }
+        ForEach(turns) { turn in NativeTurnTimeline(turn: turn, mode: mode).equatable() }
     }
 }
 
-private struct NativeTurnTimeline: View {
+private struct NativeTurnTimeline: View, Equatable {
     let turn: NativeConversationTurn
     let mode: NativeOutputMode
     @State private var thinkingExpanded = false
     @State private var executionExpanded = false
 
-    private var sections: [NativeProcessSection] {
-        NativeConversationPresentation.sections(turn.process)
+    static func == (lhs: NativeTurnTimeline, rhs: NativeTurnTimeline) -> Bool {
+        lhs.mode == rhs.mode && lhs.turn == rhs.turn
     }
 
-    private var thinkingMessages: [ChatMessage] {
-        sections.filter { $0.kind == .thinking }.flatMap(\.messages)
-    }
-
-    private var executionSections: [NativeProcessSection] {
-        sections.filter { $0.kind != .thinking }
-    }
-
-    private var toolMessages: [ChatMessage] {
-        executionSections.filter { $0.kind == .tools }.flatMap(\.messages)
-    }
-
-    private var fileChanges: [NativeFileDiffStat] {
-        NativeConversationPresentation.fileDiffStats(from: toolMessages)
-    }
-
-    private var surfacedToolSVGs: [String] {
-        let conclusionText = turn.conclusion?.text ?? ""
-        guard !conclusionText.lowercased().contains(".svg") else { return [] }
-        var seen = Set(NativeMediaReferences.svgs(conclusionText))
-        var result: [String] = []
-        for message in toolMessages {
-            for svg in NativeMediaReferences.writtenSVG(message) where seen.insert(svg).inserted {
-                result.append(svg)
-            }
-        }
-        return result
-    }
+    private var sections: [NativeProcessSection] { turn.sections }
+    private var thinkingMessages: [ChatMessage] { turn.thinkingMessages }
+    private var executionSections: [NativeProcessSection] { turn.executionSections }
+    private var toolMessages: [ChatMessage] { turn.toolMessages }
+    private var fileChanges: [NativeFileDiffStat] { turn.fileChanges }
+    private var surfacedToolSVGs: [String] { turn.surfacedToolSVGs }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let user = turn.user {
-                NativeMessageRow(message: user).id(user.id)
+                NativeMessageRow(message: user).equatable().id(user.id)
             }
             if turn.running {
                 if mode != .conclusion {
@@ -76,7 +54,7 @@ private struct NativeTurnTimeline: View {
                 }
             }
             if let final = turn.conclusion {
-                NativeMessageRow(message: final).id(final.id)
+                NativeMessageRow(message: final).equatable().id(final.id)
             }
             if !turn.running && !fileChanges.isEmpty {
                 NativeEditedFilesCard(changes: fileChanges)
@@ -308,7 +286,7 @@ private struct NativeToolGroup: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(section.messages) { message in
-                        NativeToolActionRow(message: message)
+                        NativeToolActionRow(message: message).equatable()
                     }
                 }
             }
@@ -316,16 +294,22 @@ private struct NativeToolGroup: View {
     }
 }
 
-private struct NativeToolActionRow: View {
+private struct NativeToolActionRow: View, Equatable {
     let message: ChatMessage
     @State private var showDetail = false
 
-    private var brief: NativeToolBrief { NativeConversationPresentation.toolBrief(message) }
-    private var diff: (added: Int, removed: Int, lines: [NativeDiffLine]) { NativeConversationPresentation.computeToolDiff(message) }
-    private var failed: Bool { message.value["isError"].bool }
-    private var active: Bool { ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string) }
+    static func == (lhs: NativeToolActionRow, rhs: NativeToolActionRow) -> Bool {
+        lhs.message.id == rhs.message.id
+            && lhs.message.value["toolState"].string == rhs.message.value["toolState"].string
+            && lhs.message.value["isError"].bool == rhs.message.value["isError"].bool
+            && lhs.message.value["toolOutput"].string.utf8.count == rhs.message.value["toolOutput"].string.utf8.count
+    }
 
     var body: some View {
+        let brief = NativeConversationPresentation.toolBrief(message)
+        let diff = NativeConversationPresentation.computeToolDiff(message)
+        let failed = message.value["isError"].bool
+        let active = ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string)
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 withAnimation(.snappy(duration: 0.18)) { showDetail.toggle() }
@@ -374,9 +358,18 @@ private struct NativeToolActionRow: View {
                     if !diff.lines.isEmpty {
                         NativeUnifiedDiffView(lines: diff.lines, maxHeight: 240)
                     }
+                    if message.value["details"] != .null {
+                        let paramsPretty = message.value["details"].pretty
+                        if !paramsPretty.isEmpty && paramsPretty != "{}" {
+                            NativeCodeBlock(language: "参数", code: paramsPretty, collapsed: false)
+                        }
+                    }
                     ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
                         if block["type"].string == "text" {
-                            NativeMarkdown(text: block["text"].string, secondary: true)
+                            let textStr = block["text"].string
+                            if !textStr.isEmpty {
+                                NativeMarkdown(text: textStr, secondary: true).equatable()
+                            }
                         } else if block["type"].string == "toolCall" {
                             NativeCodeBlock(
                                 language: "参数",
@@ -424,7 +417,7 @@ private struct NativeThinkingCard: View {
                         .foregroundStyle(NativeTheme.accent)
                 }
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true)
+            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -454,7 +447,7 @@ private struct NativeSummaryCard: View {
                         .foregroundStyle(NativeTheme.accent)
                 }
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true)
+            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

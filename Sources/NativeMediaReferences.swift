@@ -1,13 +1,16 @@
 import Foundation
 
 enum NativeMediaReferences {
+    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp", "tiff"]
+    private static let svgRegex = try! NSRegularExpression(pattern: #"<svg\b[^>]*>[\s\S]*?</svg>"#, options: .caseInsensitive)
+
     static func isImage(_ url: URL) -> Bool {
-        ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp", "tiff"].contains(url.pathExtension.lowercased())
+        imageExtensions.contains(url.pathExtension.lowercased())
     }
     static func svgs(_ text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"<svg\b[^>]*>[\s\S]*?</svg>"#, options: .caseInsensitive) else { return [] }
+        guard text.utf8.count >= 11, text.range(of: "<svg", options: .caseInsensitive) != nil else { return [] }
         var found: [String] = []
-        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        for match in svgRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             if let range = Range(match.range, in: text) {
                 let snippet = String(text[range])
                 if !found.contains(snippet) { found.append(snippet) }

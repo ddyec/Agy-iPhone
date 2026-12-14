@@ -193,9 +193,40 @@ struct LiveTranscript {
     }
 }
 
+private final class MarkdownBlockCacheBox: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+}
+
 enum MarkdownBlock: Equatable {
     case text(String), code(String, String), table([[String]])
+
+    private static let cache: NSCache<NSString, MarkdownBlockCacheBox> = {
+        let c = NSCache<NSString, MarkdownBlockCacheBox>()
+        c.countLimit = 384
+        return c
+    }()
+
+    static func parseCached(_ source: String) -> [MarkdownBlock] {
+        guard !source.isEmpty else { return [] }
+        // Fast O(1) path for pure prose without fences or table pipes.
+        if !source.contains("```") && !source.contains("~~~") && !source.contains("|") {
+            return [.text(source)]
+        }
+        let key = source as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = parse(source)
+        cache.setObject(MarkdownBlockCacheBox(parsed), forKey: key)
+        return parsed
+    }
+
     static func parse(_ source: String) -> [MarkdownBlock] {
+        guard !source.isEmpty else { return [] }
+        if !source.contains("```") && !source.contains("~~~") && !source.contains("|") {
+            return [.text(source)]
+        }
         let lines = source.components(separatedBy: "\n")
         var result: [MarkdownBlock] = [], paragraph: [String] = [], code: [String] = []
         var fence: String?, language = "", index = 0

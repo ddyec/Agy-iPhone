@@ -1,10 +1,20 @@
 import SwiftUI
 import UIKit
 
-struct NativeMessageRow: View {
+struct NativeMessageRow: View, Equatable {
     let message: ChatMessage
     var streaming = false
     @State private var copied = false
+
+    static func == (lhs: NativeMessageRow, rhs: NativeMessageRow) -> Bool {
+        lhs.streaming == rhs.streaming
+            && lhs.message.id == rhs.message.id
+            && lhs.message.value["toolState"].string == rhs.message.value["toolState"].string
+            && lhs.message.value["isError"].bool == rhs.message.value["isError"].bool
+            && lhs.message.value["toolOutput"].string.utf8.count == rhs.message.value["toolOutput"].string.utf8.count
+            && lhs.message.text.utf8.count == rhs.message.text.utf8.count
+            && lhs.message.text.suffix(24) == rhs.message.text.suffix(24)
+    }
 
     private var isUser: Bool { message.role == "user" }
     private var isGuidance: Bool { message.value["presentationKind"].string == "guidance" }
@@ -56,6 +66,12 @@ struct NativeMessageRow: View {
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 8) {
                     NativeMessageMedia(message: message)
+                    if message.value["details"] != .null {
+                        let paramsPretty = message.value["details"].pretty
+                        if !paramsPretty.isEmpty && paramsPretty != "{}" {
+                            NativeCodeBlock(language: "json", code: paramsPretty, collapsed: false)
+                        }
+                    }
                     ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in content(block) }
                 }.padding(.top, 6)
             } label: {
@@ -150,10 +166,10 @@ struct NativeMessageRow: View {
     @ViewBuilder private func content(_ block: WireValue) -> some View {
         switch block["type"].string {
         case "text":
-            NativeMarkdown(text: block["text"].string)
+            NativeMarkdown(text: block["text"].string, streaming: streaming).equatable()
         case "thinking":
             DisclosureGroup("思考过程") {
-                NativeMarkdown(text: block["thinking"].string, secondary: true)
+                NativeMarkdown(text: block["thinking"].string, secondary: true, streaming: streaming).equatable()
                     .padding(.top, 4)
             }.font(.callout)
         case "toolCall":
@@ -174,76 +190,41 @@ struct NativeMessageRow: View {
     }
 }
 
-private final class NativeMarkdownBlockBox: NSObject {
-    let blocks: [MarkdownBlock]
-    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
-}
-
-private final class NativeMarkdownCache {
-    static let shared = NativeMarkdownCache()
-    private let blockCache: NSCache<NSString, NativeMarkdownBlockBox> = {
-        let c = NSCache<NSString, NativeMarkdownBlockBox>()
-        c.countLimit = 256
-        return c
-    }()
-
-    func blocks(for text: String) -> [MarkdownBlock] {
-        let key = text as NSString
-        if let hit = blockCache.object(forKey: key) {
-            return hit.blocks
-        }
-        let parsed = MarkdownBlock.parse(text)
-        blockCache.setObject(NativeMarkdownBlockBox(parsed), forKey: key)
-        return parsed
-    }
-}
-
-struct NativeMarkdown: View {
+struct NativeMarkdown: View, Equatable {
     let text: String
     var secondary: Bool = false
+    var streaming: Bool = false
     @AppStorage("nativeOutputMode") private var outputMode = NativeOutputMode.original.rawValue
 
-    private enum Segment: Identifiable {
-        case body(String)
-        case heading(Int, String)
-        case quote(String)
-        case listItem(String, String)
-        case divider
-
-        var id: String {
-            switch self {
-            case .body(let s): return "b:" + s
-            case .heading(let l, let s): return "h\(l):" + s
-            case .quote(let s): return "q:" + s
-            case .listItem(let b, let s): return "l:" + b + ":" + s
-            case .divider: return "hr"
-            }
-        }
+    static func == (lhs: NativeMarkdown, rhs: NativeMarkdown) -> Bool {
+        lhs.secondary == rhs.secondary && lhs.streaming == rhs.streaming && lhs.text == rhs.text
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(NativeMarkdownCache.shared.blocks(for: text).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(MarkdownBlock.parseCached(text).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let value):
-                    let inlineSVGs = NativeMediaReferences.svgs(value)
+                    let inlineSVGs = streaming ? [] : NativeMediaReferences.svgs(value)
                     if !inlineSVGs.isEmpty {
                         let stripped = inlineSVGs.reduce(value) { $0.replacingOccurrences(of: $1, with: "") }
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !stripped.isEmpty { paragraphs(stripped) }
+                        if !stripped.isEmpty {
+                            NativeSelectableText(text: stripped, style: secondary ? .secondaryBody : .body, markdown: true, richProse: true)
+                        }
                         ForEach(Array(inlineSVGs.enumerated()), id: \.offset) { _, svg in
                             NativeMediaPreview(svgMarkup: svg)
                             NativeCodeBlock(language: "SVG 源码", code: svg, collapsed: true)
                         }
-                    } else {
-                        paragraphs(value)
+                    } else if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        NativeSelectableText(text: value, style: secondary ? .secondaryBody : .body, markdown: true, richProse: true)
                     }
                 case .code(let language, let code):
-                    if let svg = NativeMediaReferences.svg(code) {
+                    if !streaming, let svg = NativeMediaReferences.svg(code) {
                         NativeMediaPreview(svgMarkup: svg)
                         NativeCodeBlock(language: language.isEmpty ? "SVG 源码" : language, code: code, collapsed: true)
                             .id("svg-code-" + language)
-                    } else if let html = NativeMediaReferences.htmlDocument(language: language, code: code) {
+                    } else if !streaming, let html = NativeMediaReferences.htmlDocument(language: language, code: code) {
                         NativeHTMLPreviewCard(html: html)
                         NativeCodeBlock(language: language.isEmpty ? "HTML 源码" : language, code: code, collapsed: true)
                             .id("html-code-" + language)
@@ -255,101 +236,11 @@ struct NativeMarkdown: View {
                     NativeMarkdownTable(rows: rows)
                 }
             }
-            NativeFileLinks(text: text)
+            if !streaming {
+                NativeFileLinks(text: text)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func parseSegments(_ value: String) -> [Segment] {
-        var result: [Segment] = []
-        var bodyLines: [String] = []
-        var quoteLines: [String] = []
-
-        func flushBody() {
-            let joined = bodyLines.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !joined.isEmpty { result.append(.body(joined)) }
-            bodyLines.removeAll(keepingCapacity: true)
-        }
-
-        func flushQuote() {
-            let joined = quoteLines.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !joined.isEmpty { result.append(.quote(joined)) }
-            quoteLines.removeAll(keepingCapacity: true)
-        }
-
-        for line in value.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushBody(); flushQuote()
-                result.append(.divider)
-            } else if line.hasPrefix("### ") {
-                flushBody(); flushQuote()
-                result.append(.heading(3, String(line.dropFirst(4))))
-            } else if line.hasPrefix("## ") {
-                flushBody(); flushQuote()
-                result.append(.heading(2, String(line.dropFirst(3))))
-            } else if line.hasPrefix("# ") {
-                flushBody(); flushQuote()
-                result.append(.heading(1, String(line.dropFirst(2))))
-            } else if line.hasPrefix("> ") || trimmed == ">" {
-                flushBody()
-                quoteLines.append(line.hasPrefix("> ") ? String(line.dropFirst(2)) : "")
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                flushBody(); flushQuote()
-                let content = String(trimmed.dropFirst(2))
-                result.append(.listItem("•", content))
-            } else if let dotRange = trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
-                flushBody(); flushQuote()
-                let marker = String(trimmed[..<dotRange.upperBound]).trimmingCharacters(in: .whitespaces)
-                let content = String(trimmed[dotRange.upperBound...])
-                result.append(.listItem(marker, content))
-            } else {
-                flushQuote()
-                if trimmed.isEmpty {
-                    flushBody()
-                } else {
-                    bodyLines.append(line)
-                }
-            }
-        }
-        flushBody(); flushQuote()
-        return result
-    }
-
-    @ViewBuilder private func paragraphs(_ value: String) -> some View {
-        let segments = parseSegments(value)
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                switch segment {
-                case .heading(let level, let content):
-                    NativeSelectableText(
-                        text: content,
-                        style: level == 1 ? .title2 : level == 2 ? .title3 : .headline,
-                        textColor: secondary ? .secondaryLabel : nil
-                    )
-                    .padding(.top, 2)
-                case .quote(let content):
-                    HStack(alignment: .top, spacing: 10) {
-                        Capsule()
-                            .fill(NativeTheme.accent.opacity(0.7))
-                            .frame(width: 3)
-                        NativeSelectableText(text: content, style: .secondaryBody)
-                    }
-                    .padding(.vertical, 2)
-                case .listItem(let marker, let content):
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(marker)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        NativeSelectableText(text: content, style: secondary ? .secondaryBody : .body)
-                    }
-                case .divider:
-                    Divider().padding(.vertical, 4)
-                case .body(let content):
-                    NativeSelectableText(text: content, style: secondary ? .secondaryBody : .body)
-                }
-            }
-        }
     }
 }
 

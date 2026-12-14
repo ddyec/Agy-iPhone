@@ -1,11 +1,29 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import ImageIO
 
 struct AGYDraftAttachment: Identifiable {
     let id = UUID()
     let imported: ImportedAttachment
     var uploaded: AGYAttachment?
+    let thumbnail: UIImage?
+
+    init(imported: ImportedAttachment, uploaded: AGYAttachment? = nil) {
+        self.imported = imported
+        self.uploaded = uploaded
+        if imported.mime.hasPrefix("image/"),
+           let source = CGImageSourceCreateWithData(imported.data as CFData, nil),
+           let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: 120
+           ] as CFDictionary) {
+            self.thumbnail = UIImage(cgImage: cg)
+        } else {
+            self.thumbnail = nil
+        }
+    }
 }
 
 @MainActor final class AGYStore: ObservableObject {
@@ -14,7 +32,18 @@ struct AGYDraftAttachment: Identifiable {
     @Published var connected = false
     @Published var busy = false
     @Published var sessions: [AGYSession] = []
-    @Published var selected: AGYSession? { didSet { updateLiveActivity() } }
+    @Published var selected: AGYSession? {
+        didSet {
+            rebuildPresentationCache()
+            updateLiveActivity()
+        }
+    }
+    private(set) var cachedPresentedMessages: [ChatMessage] = []
+    private(set) var cachedTurns: [NativeConversationTurn] = []
+    private var presentedMessageCache: [String: (fingerprint: Int, items: [ChatMessage])] = [:]
+    private var lastPresentedSessionID = ""
+    private var lastPresentedRevision = -1
+    private var lastPresentedRunning = false
     @Published private(set) var homeConfig = AGYConfigurationMemory(model: "", approvalMode: "review", mode: "plan", workspace: "")
     @Published var models: [AGYModel] = []
     @Published var families: [AGYModelFamily] = []
@@ -55,6 +84,7 @@ struct AGYDraftAttachment: Identifiable {
     private var streamFlushTask: Task<Void, Never>?
     private var pendingStreamSnapshot: AGYSession?
     private var lastStreamApplyTime: ContinuousClock.Instant?
+    private var lastStreamEventAt: ContinuousClock.Instant?
     private var backgroundDeadline: Task<Void, Never>?
     private var backgroundID: UIBackgroundTaskIdentifier = .invalid
     private var epoch = UUID()
@@ -85,7 +115,70 @@ struct AGYDraftAttachment: Identifiable {
         }
         return "\(modelName) · \(effortLabel)"
     }
-    var presentedMessages: [ChatMessage] { (selected?.messages ?? []).flatMap(\.presented) }
+    var presentedMessages: [ChatMessage] { cachedPresentedMessages }
+
+    private static func messageFingerprint(_ m: AGYMessage) -> Int {
+        var h = Hasher()
+        h.combine(m.id)
+        h.combine(m.role)
+        h.combine(m.text.utf8.count)
+        h.combine(m.text.suffix(16))
+        h.combine(m.finalText?.utf8.count ?? -1)
+        h.combine(m.tools?.count ?? 0)
+        if let tools = m.tools {
+            for t in tools {
+                h.combine(t.id)
+                h.combine(t.state)
+                h.combine(t.output.utf8.count)
+                h.combine(t.isError)
+            }
+        }
+        h.combine(m.steps?.count ?? 0)
+        if let lastStep = m.steps?.last {
+            h.combine(lastStep.index)
+            h.combine(lastStep.text.utf8.count)
+            h.combine(lastStep.thinking?.utf8.count ?? -1)
+        }
+        h.combine(m.guidance?.count ?? 0)
+        h.combine(m.attachments?.count ?? 0)
+        return h.finalize()
+    }
+
+    private func rebuildPresentationCache() {
+        guard let s = selected else {
+            cachedPresentedMessages = []
+            cachedTurns = []
+            presentedMessageCache.removeAll(keepingCapacity: false)
+            lastPresentedSessionID = ""
+            lastPresentedRevision = -1
+            lastPresentedRunning = false
+            return
+        }
+        if s.id == lastPresentedSessionID && s.revision == lastPresentedRevision && s.running == lastPresentedRunning {
+            return
+        }
+        if s.id != lastPresentedSessionID {
+            presentedMessageCache.removeAll(keepingCapacity: true)
+        }
+        var flat: [ChatMessage] = []
+        let rawMessages = s.messages ?? []
+        flat.reserveCapacity(rawMessages.count * 2)
+        for msg in rawMessages {
+            let fp = Self.messageFingerprint(msg)
+            if let hit = presentedMessageCache[msg.id], hit.fingerprint == fp {
+                flat.append(contentsOf: hit.items)
+            } else {
+                let items = msg.presented
+                presentedMessageCache[msg.id] = (fp, items)
+                flat.append(contentsOf: items)
+            }
+        }
+        cachedPresentedMessages = flat
+        cachedTurns = NativeConversationPresentation.turns(flat, live: nil, running: s.running)
+        lastPresentedSessionID = s.id
+        lastPresentedRevision = s.revision
+        lastPresentedRunning = s.running
+    }
     var draftKey: String { "draft-" + (selected?.id ?? "new") }
     var storedURL: String {
         guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return "" }
@@ -541,6 +634,7 @@ struct AGYDraftAttachment: Identifiable {
         streamFlushTask = nil
         pendingStreamSnapshot = nil
         lastStreamApplyTime = nil
+        lastStreamEventAt = nil
     }
 
     private func applyStreamSnapshot(_ snapshot: AGYSession, id: String, token: UUID, account: UUID) {
@@ -571,10 +665,11 @@ struct AGYDraftAttachment: Identifiable {
                     let sinceRev = self.selected?.revision
                     try await api.events(id, sinceRevision: sinceRev) { [weak self] snapshot in
                         guard let self, self.selected?.id == id, self.epoch == account, self.selectionEpoch == token else { return }
+                        self.lastStreamEventAt = .now
                         if let current = self.selected, snapshot.revision <= current.revision { return }
                         let urgent = !snapshot.running || (snapshot.approvals?.isEmpty == false) || self.lastStreamApplyTime == nil
                         let elapsed = self.lastStreamApplyTime.map { $0.duration(to: .now) } ?? .seconds(1)
-                        if urgent || elapsed >= .milliseconds(90) {
+                        if urgent || elapsed >= .milliseconds(150) {
                             self.streamFlushTask?.cancel()
                             self.pendingStreamSnapshot = nil
                             self.applyStreamSnapshot(snapshot, id: id, token: token, account: account)
@@ -582,7 +677,7 @@ struct AGYDraftAttachment: Identifiable {
                             self.pendingStreamSnapshot = snapshot
                             if self.streamFlushTask == nil || self.streamFlushTask?.isCancelled == true {
                                 self.streamFlushTask = Task { [weak self] in
-                                    try? await Task.sleep(for: .milliseconds(90))
+                                    try? await Task.sleep(for: .milliseconds(150))
                                     guard !Task.isCancelled, let self, let pending = self.pendingStreamSnapshot else { return }
                                     self.pendingStreamSnapshot = nil
                                     self.streamFlushTask = nil
@@ -617,7 +712,9 @@ struct AGYDraftAttachment: Identifiable {
                 guard let self, self.epoch == account, self.selectionEpoch == selection, self.selected?.id == id,
                       AGYActivityRefreshPolicy.shouldSynchronize(foreground: self.foreground, hasBackgroundTime: self.backgroundID != .invalid, running: self.selected?.running == true) else { return }
                 do {
-                    if let snapshot = try await api.sessionSnapshot(id, sinceRevision: self.selected?.revision) {
+                    // When foreground SSE is actively delivering events, skip redundant HTTP polling.
+                    let sseFresh = self.foreground && (self.lastStreamEventAt.map { $0.duration(to: .now) < .seconds(12) } ?? false)
+                    if !sseFresh, let snapshot = try await api.sessionSnapshot(id, sinceRevision: self.selected?.revision) {
                         guard !Task.isCancelled, self.epoch == account, self.selectionEpoch == selection, self.selected?.id == id else { return }
                         if snapshot.revision > (self.selected?.revision ?? -1) {
                             self.selected = snapshot; self.reconcilePending(snapshot)
