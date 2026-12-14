@@ -107,7 +107,7 @@ private struct NativeTurnTimeline: View, Equatable {
                 if !thinkingMessages.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            withAnimation(.snappy(duration: 0.2)) { thinkingExpanded.toggle() }
+                            thinkingExpanded.toggle()
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "brain")
@@ -151,7 +151,7 @@ private struct NativeTurnTimeline: View, Equatable {
                 if !executionSections.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            withAnimation(.snappy(duration: 0.2)) { executionExpanded.toggle() }
+                            executionExpanded.toggle()
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "terminal")
@@ -251,7 +251,7 @@ private struct NativeToolGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     if active {
@@ -312,7 +312,7 @@ private struct NativeToolActionRow: View, Equatable {
         let active = ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string)
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.snappy(duration: 0.18)) { showDetail.toggle() }
+                showDetail.toggle()
             } label: {
                 HStack(spacing: 8) {
                     if active {
@@ -492,7 +492,7 @@ private struct NativeEditedFilesCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.badge.gearshape")

@@ -393,6 +393,9 @@ private struct AGYConversationScreen: View {
     @State private var jumpToLatest = 0
     @State private var composerFocused = false
     @State private var lastAutoScrollAt: ContinuousClock.Instant?
+    @State private var visibleLimit = 20
+    @State private var initialAnchoredSession = ""
+    @State private var anchorTask: Task<Void, Never>?
 
     private var displayedSession: AGYSession? {
         store.selected?.id == sessionID ? store.selected : nil
@@ -400,6 +403,18 @@ private struct AGYConversationScreen: View {
 
     private var scrollTrigger: String {
         "\(sessionID)-\(displayedSession?.revision ?? 0)-\(displayedSession?.messages?.count ?? 0)-\(displayedSession?.approvals?.count ?? 0)-\(outputMode)"
+    }
+
+    private func anchorToBottom(_ proxy: ScrollViewProxy) {
+        initialAnchoredSession = sessionID
+        proxy.scrollTo("bottom", anchor: .bottom)
+        anchorTask?.cancel()
+        anchorTask = Task { @MainActor in
+            // One post-layout confirmation pass after UITextView intrinsic heights settle.
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, following, !userInteracting else { return }
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
     }
 
     private var activeInbox: [AGYInboxItem] {
@@ -431,11 +446,20 @@ private struct AGYConversationScreen: View {
                     lastRawMessageID: displayedSession?.messages?.last?.id,
                     presentedMessages: displayedSession != nil ? store.cachedPresentedMessages : [],
                     presentedTurns: displayedSession != nil ? store.cachedTurns : [],
+                    visibleLimit: visibleLimit,
                     approvals: displayedSession?.approvals ?? [],
                     outputMode: outputMode,
                     error: store.error,
                     pendingSessionID: store.pending?.sessionID,
                     busy: store.busy,
+                    onShowMore: {
+                        following = false
+                        visibleLimit += 20
+                    },
+                    onShowAll: {
+                        following = false
+                        visibleLimit = 10_000
+                    },
                     onSelectSession: { id in Task { await store.select(id) } },
                     onRetryPending: { Task { await store.retryPending() } }
                 )
@@ -444,14 +468,40 @@ private struct AGYConversationScreen: View {
                 .padding(.top, 12)
                 .padding(.bottom, 14)
             }
-            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .modifier(NativeScrollTrackingModifier(
                 following: $following,
                 userInteracting: $userInteracting,
                 nearBottom: $nearBottom
             ))
+            .onAppear {
+                if displayedSession != nil && initialAnchoredSession != sessionID {
+                    anchorToBottom(proxy)
+                }
+            }
+            .onDisappear {
+                anchorTask?.cancel()
+                anchorTask = nil
+            }
+            .onChange(of: sessionID) { _, _ in
+                following = true
+                nearBottom = true
+                visibleLimit = 20
+                initialAnchoredSession = ""
+                if displayedSession != nil {
+                    anchorToBottom(proxy)
+                }
+            }
+            .onChange(of: displayedSession?.id) { _, newID in
+                if newID == sessionID && initialAnchoredSession != sessionID {
+                    anchorToBottom(proxy)
+                }
+            }
             .onChange(of: scrollTrigger) { _, _ in
+                if displayedSession != nil && initialAnchoredSession != sessionID {
+                    anchorToBottom(proxy)
+                    return
+                }
                 guard following && !userInteracting else { return }
                 let settled = displayedSession?.running != true
                 let elapsed = lastAutoScrollAt.map { $0.duration(to: .now) } ?? .seconds(1)
@@ -462,10 +512,8 @@ private struct AGYConversationScreen: View {
             .onChange(of: jumpToLatest) { _, _ in
                 following = true
                 nearBottom = true
-                DispatchQueue.main.async {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        proxy.scrollTo("bottom", anchor: .bottom)
-                    }
+                withAnimation(.snappy(duration: 0.22)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
         }
@@ -564,9 +612,6 @@ private struct NativeScrollTrackingModifier: ViewModifier {
                     return distance.isFinite && distance <= 48
                 } action: { _, isNearBottom in
                     nearBottom = isNearBottom
-                    if !userInteracting && isNearBottom {
-                        following = true
-                    }
                 }
         } else {
             content
@@ -1324,11 +1369,14 @@ private struct AGYConversationTranscript: View, Equatable {
     let lastRawMessageID: String?
     let presentedMessages: [ChatMessage]
     let presentedTurns: [NativeConversationTurn]
+    let visibleLimit: Int
     let approvals: [AGYApproval]
     let outputMode: String
     let error: String?
     let pendingSessionID: String?
     let busy: Bool
+    let onShowMore: () -> Void
+    let onShowAll: () -> Void
     let onSelectSession: (String) -> Void
     let onRetryPending: () -> Void
 
@@ -1337,6 +1385,7 @@ private struct AGYConversationTranscript: View, Equatable {
             && lhs.hasSelected == rhs.hasSelected
             && lhs.revision == rhs.revision
             && lhs.running == rhs.running
+            && lhs.visibleLimit == rhs.visibleLimit
             && lhs.approvals.count == rhs.approvals.count
             && lhs.approvals.first?.id == rhs.approvals.first?.id
             && lhs.presentedMessages.count == rhs.presentedMessages.count
@@ -1349,23 +1398,24 @@ private struct AGYConversationTranscript: View, Equatable {
 
     var body: some View {
         let isOriginal = outputMode == NativeOutputMode.original.rawValue
-        let useEager = isOriginal ? presentedMessages.count <= 20 : presentedTurns.count <= 10
-
-        if useEager {
-            VStack(alignment: .leading, spacing: 14) {
-                transcriptRows(isOriginal: isOriginal)
-            }
-        } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                transcriptRows(isOriginal: isOriginal)
-            }
+        // Always use a single stable top-anchored VStack with window pagination.
+        // Never swap VStack <-> LazyVStack or combine LazyVStack with defaultScrollAnchor(.bottom),
+        // which causes blank-screen offsets on open and flying scroll bars on expand in iOS 18/26.
+        VStack(alignment: .leading, spacing: 14) {
+            transcriptRows(isOriginal: isOriginal)
         }
     }
 
     @ViewBuilder private func transcriptRows(isOriginal: Bool) -> some View {
             if !presentedMessages.isEmpty {
                 if isOriginal {
-                    ForEach(presentedMessages) { message in
+                    let msgLimit = visibleLimit * 2
+                    let hiddenCount = max(0, presentedMessages.count - msgLimit)
+                    let shownMessages = hiddenCount > 0 ? Array(presentedMessages.suffix(msgLimit)) : presentedMessages
+                    if hiddenCount > 0 {
+                        olderHistoryBar(label: "还有 \(hiddenCount) 条更早消息")
+                    }
+                    ForEach(shownMessages) { message in
                         NativeMessageRow(
                             message: message,
                             streaming: message.id == lastRawMessageID && running
@@ -1373,8 +1423,13 @@ private struct AGYConversationTranscript: View, Equatable {
                         .equatable()
                     }
                 } else {
+                    let hiddenTurns = max(0, presentedTurns.count - visibleLimit)
+                    let shownTurns = hiddenTurns > 0 ? Array(presentedTurns.suffix(visibleLimit)) : presentedTurns
+                    if hiddenTurns > 0 {
+                        olderHistoryBar(label: "还有 \(hiddenTurns) 轮更早对话")
+                    }
                     NativeConversationTurns(
-                        turns: presentedTurns,
+                        turns: shownTurns,
                         mode: NativeOutputMode(rawValue: outputMode) ?? .steps
                     )
                 }
@@ -1437,6 +1492,32 @@ private struct AGYConversationTranscript: View, Equatable {
             }
 
             Color.clear.frame(height: 1).id("bottom")
+    }
+
+    private func olderHistoryBar(label: String) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onShowMore) {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                    Text("\(label) · 加载更多")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(NativeTheme.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(NativeTheme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(NativeTheme.border, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+
+            Button("全部显示", action: onShowAll)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 2)
     }
 }
 
