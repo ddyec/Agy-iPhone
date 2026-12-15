@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify-and-screenshot:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -21,37 +21,57 @@ jobs:
           bash scripts/check-local.sh
           swift scripts/prepare-icon.swift
 
-      - name: Select iOS 26 iPhone Simulator
+      - name: Create fresh iOS 26 iPhone Simulator
         run: |
-          xcrun simctl runtime list || true
+          xcrun simctl list -j devices > /dev/null || true
           python3 - <<'PY' > sim.env
           import json, subprocess, sys
-          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-          candidates = []
-          for runtime, devs in data.get("devices", {}).items():
-              if "iOS" not in runtime:
-                  continue
-              for d in devs:
-                  if not d.get("isAvailable", False):
-                      continue
-                  name = d.get("name", "")
-                  if "iPhone" not in name:
-                      continue
-                  score = 0
-                  if "26" in runtime: score += 100
-                  if "Pro" in name and "Max" not in name: score += 30
-                  elif "Pro Max" in name: score += 20
-                  elif "17" in name: score += 25
-                  elif "16" in name: score += 15
-                  candidates.append((score, runtime, name, d["udid"]))
-          candidates.sort(reverse=True)
-          if not candidates:
-              print("No available iPhone simulator found", file=sys.stderr)
-              sys.exit(1)
-          score, runtime, name, udid = candidates[0]
+
+          runtimes = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "-j"])).get("runtimes", [])
+          ios_runtimes = [r for r in runtimes if r.get("isAvailable") and "iOS" in r.get("identifier", "")]
+          ios_runtimes.sort(key=lambda r: (26 if "26" in r.get("version", "") else 0, r.get("version", "")), reverse=True)
+
+          devtypes = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"])).get("devicetypes", [])
+          iphones = [d for d in devtypes if "iPhone" in d.get("name", "")]
+          def score_dt(d):
+              name = d.get("name", "")
+              s = 0
+              if "17" in name: s += 40
+              elif "16" in name: s += 30
+              if "Pro" in name and "Max" not in name: s += 20
+              elif "Pro Max" in name: s += 10
+              return (s, name)
+          iphones.sort(key=score_dt, reverse=True)
+
+          udid = None
+          name = None
+          runtime_id = None
+          if ios_runtimes and iphones:
+              runtime_id = ios_runtimes[0]["identifier"]
+              dt_id = iphones[0]["identifier"]
+              name = iphones[0]["name"]
+              try:
+                  udid = subprocess.check_output(["xcrun", "simctl", "create", "AGY-iOS26-Snapshot", dt_id, runtime_id], text=True).strip()
+              except subprocess.CalledProcessError:
+                  udid = None
+
+          if not udid:
+              data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+              candidates = []
+              for rt, devs in data.get("devices", {}).items():
+                  if "iOS" not in rt: continue
+                  for d in devs:
+                      if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                          candidates.append((100 if "26" in rt else 0, d["name"], rt, d["udid"]))
+              candidates.sort(reverse=True)
+              if not candidates:
+                  print("No available iPhone simulator found", file=sys.stderr)
+                  sys.exit(1)
+              _, name, runtime_id, udid = candidates[0]
+
           print(f"DEVICE_UDID={udid}")
           print(f"DEVICE_NAME={name}")
-          print(f"DEVICE_RUNTIME={runtime}")
+          print(f"DEVICE_RUNTIME={runtime_id}")
           PY
           cat sim.env
           cat sim.env >> "$GITHUB_ENV"
@@ -76,13 +96,53 @@ jobs:
           xcrun simctl boot "$UDID" || true
           python3 - <<'PY' "$UDID"
           import subprocess, sys, time
+
           udid = sys.argv[1]
-          try:
-              subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180, check=False)
-          except subprocess.TimeoutExpired:
-              print("WARNING: bootstatus reached 180s timeout; continuing after SpringBoard warmup", flush=True)
-              time.sleep(5)
+          proc = subprocess.Popen(
+              ["xcrun", "simctl", "bootstatus", udid, "-b"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          start = time.monotonic()
+          migration_started = None
+          kicked_migrator = False
+
+          while True:
+              if proc.poll() is not None:
+                  print(f"bootstatus exited with code {proc.returncode} in {time.monotonic() - start:.1f}s", flush=True)
+                  break
+              elapsed = time.monotonic() - start
+              if elapsed > 150:
+                  print("bootstatus hit 150s ceiling; terminating bootstatus wait", flush=True)
+                  proc.terminate()
+                  break
+              if proc.stdout:
+                  import select
+                  ready, _, _ = select.select([proc.stdout], [], [], 2.0)
+                  if ready:
+                      line = proc.stdout.readline()
+                      if line:
+                          print(line, end="", flush=True)
+                          if "Data Migration" in line or "CoreLocationMigrator" in line or "locationd.migrator" in line:
+                              if migration_started is None:
+                                  migration_started = time.monotonic()
+              if migration_started and not kicked_migrator and (time.monotonic() - migration_started) > 45:
+                  print("CoreLocationMigrator stalled > 45s; interrupting stuck datamigrator...", flush=True)
+                  subprocess.run(["pkill", "-9", "-f", "datamigrator"], check=False)
+                  subprocess.run(["pkill", "-9", "-f", "CoreLocationMigrator"], check=False)
+                  kicked_migrator = True
+              time.sleep(0.2)
+
+          # Wait briefly for SpringBoard UI readiness
+          for attempt in range(15):
+              chk = subprocess.run(["xcrun", "simctl", "spawn", udid, "launchctl", "print", "system/com.apple.SpringBoard"], capture_output=True, text=True)
+              if chk.returncode == 0 and "state = running" in chk.stdout:
+                  print(f"SpringBoard running (attempt {attempt + 1})", flush=True)
+                  break
+              time.sleep(2)
           PY
+
           xcrun simctl status_bar "$UDID" override \
             --time 9:41 \
             --dataNetwork wifi \
@@ -133,9 +193,9 @@ jobs:
             fi
             xcrun simctl launch --terminate-running-process "$UDID" com.ddyec.agy-iphone -AGYSnapshotScenario "$SCENARIO"
             if [[ "$SCENARIO" == *media* || "$SCENARIO" == *downloaded_preview* ]]; then
-              sleep 3.5
+              sleep 4.0
             else
-              sleep 2.0
+              sleep 2.5
             fi
             xcrun simctl io "$UDID" screenshot "screenshots/${SCENARIO}.png"
             echo "Captured screenshots/${SCENARIO}.png"
@@ -143,6 +203,7 @@ jobs:
 
           ls -lh screenshots/
           xcrun simctl shutdown "$UDID" || true
+          xcrun simctl delete "$UDID" || true
 
       - name: Publish screenshots to temporary review branch
         if: github.ref_name == 'feat/ios26-ui'
