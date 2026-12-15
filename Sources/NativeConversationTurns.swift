@@ -642,20 +642,25 @@ private struct NativeUnifiedDiffView: View {
         let content = ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(lines) { line in
-                    HStack(spacing: 8) {
-                        Text(String(line.kind))
-                            .font(.system(.caption, design: .monospaced).weight(.bold))
-                            .foregroundStyle(prefixColor(for: line.kind))
-                            .frame(width: 14, alignment: .center)
-                        Text(line.text.isEmpty ? " " : line.text)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(textColor(for: line.kind))
-                            .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 0) {
+                        Rectangle()
+                            .fill(gutterAccent(for: line.kind))
+                            .frame(width: 3)
+                        HStack(spacing: 8) {
+                            Text(String(line.kind))
+                                .font(.system(.caption, design: .monospaced).weight(.bold))
+                                .foregroundStyle(prefixColor(for: line.kind))
+                                .frame(width: 14, alignment: .center)
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(textColor(for: line.kind))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(rowBackground(for: line.kind))
+                    .background(Rectangle().fill(rowBackground(for: line.kind)))
                 }
             }
             .frame(minWidth: 280, alignment: .leading)
@@ -693,6 +698,14 @@ private struct NativeUnifiedDiffView: View {
         case "+": return .primary
         case "-": return .primary
         default: return .secondary
+        }
+    }
+
+    private func gutterAccent(for kind: Character) -> Color {
+        switch kind {
+        case "+": return NativeTheme.success.opacity(0.8)
+        case "-": return NativeTheme.danger.opacity(0.8)
+        default: return .clear
         }
     }
 

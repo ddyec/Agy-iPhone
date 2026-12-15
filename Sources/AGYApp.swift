@@ -593,7 +593,7 @@ struct AGYConversationScreen: View {
                 .equatable()
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
-                .padding(.bottom, 16)
+                .padding(.bottom, 26)
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollEdgeEffectStyle(.soft, for: .top)
@@ -894,67 +894,74 @@ private struct AGYComposerDock: View {
                 .glassEffect(.regular, in: Capsule())
             }
 
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 7) {
-                    Button(action: onOpenFiles) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "at")
-                                .font(.caption2.weight(.bold))
-                            Text("引用文件")
+            ScrollView(.horizontal, showsIndicators: false) {
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 7) {
+                        Button(action: onOpenFiles) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "at")
+                                    .font(.caption2.weight(.bold))
+                                Text("引用文件")
+                                    .lineLimit(1)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NativeTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NativeTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .disabled(store.busy || store.pending != nil)
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .disabled(store.busy || store.pending != nil)
 
-                    Button(action: onOpenConfiguration) {
-                        HStack(spacing: 4) {
-                            Image(systemName: store.approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
-                                .font(.caption2)
-                                .foregroundStyle(store.approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
-                            Text(store.approvalMode == "turbo" ? "Turbo" : store.approvalMode == "review" ? "逐项审批" : "旧版策略")
-                                .foregroundStyle(.primary)
+                        Button(action: onOpenConfiguration) {
+                            HStack(spacing: 4) {
+                                Image(systemName: store.approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(store.approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
+                                Text(store.approvalMode == "turbo" ? "Turbo" : store.approvalMode == "review" ? "逐项审批" : "旧版策略")
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
 
-                    if running && store.steeringReady && store.approvalMode != "legacy" {
-                        AGYBtwPillButton(
-                            composer: store.composer,
-                            disabled: store.busy || store.pending != nil
-                        ) {
-                            focused = false
-                            store.composer.dismissKeyboard()
-                            Task { await store.btw() }
+                        if running && store.steeringReady && store.approvalMode != "legacy" {
+                            AGYBtwPillButton(
+                                composer: store.composer,
+                                disabled: store.busy || store.pending != nil
+                            ) {
+                                focused = false
+                                store.composer.dismissKeyboard()
+                                Task { await store.btw() }
+                            }
                         }
-                    }
 
-                    Spacer(minLength: 0)
-
-                    Menu {
-                        Picker("输出展示", selection: $outputMode) {
-                            ForEach(NativeOutputMode.allCases) { Text($0.title).tag($0.rawValue) }
+                        Menu {
+                            Picker("输出展示", selection: $outputMode) {
+                                ForEach(NativeOutputMode.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "list.bullet.indent")
+                                    .font(.caption2)
+                                Text(NativeOutputMode(rawValue: outputMode)?.title ?? "思考与执行")
+                                    .lineLimit(1)
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "list.bullet.indent")
-                                .font(.caption2)
-                            Text(NativeOutputMode(rawValue: outputMode)?.title ?? "思考与执行")
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .glassEffect(.regular.interactive(), in: Capsule())
                     }
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .padding(.vertical, 2)
                 }
             }
 
@@ -992,13 +999,14 @@ private struct AGYComposerDock: View {
             LinearGradient(
                 stops: [
                     .init(color: NativeTheme.canvas.opacity(0.0), location: 0.0),
-                    .init(color: NativeTheme.canvas.opacity(0.76), location: 0.22),
-                    .init(color: NativeTheme.canvas.opacity(0.94), location: 0.56),
-                    .init(color: NativeTheme.canvas.opacity(0.98), location: 1.0)
+                    .init(color: NativeTheme.canvas.opacity(0.84), location: 0.20),
+                    .init(color: NativeTheme.canvas.opacity(0.96), location: 0.50),
+                    .init(color: NativeTheme.canvas, location: 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
+            .ignoresSafeArea(edges: .bottom)
             .allowsHitTesting(false)
         )
     }
@@ -1015,11 +1023,13 @@ private struct AGYBtwPillButton: View {
                 Image(systemName: "bubble.left.and.exclamationmark.bubble.right.fill")
                     .font(.caption2)
                 Text(composer.hasContent ? "BTW 顺便问" : "BTW 问进度")
+                    .lineLimit(1)
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(NativeTheme.accent)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(NativeTheme.accent.opacity(0.14)).interactive(), in: Capsule())

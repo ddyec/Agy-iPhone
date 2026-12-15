@@ -100,43 +100,14 @@ struct AGYSnapshotHost: View {
     }
 
     var body: some View {
-        Group {
-            switch controller.scenario {
-            case "connection":
-                AGYConnection()
-            case "home", "files", "history", "settings", "conversation_rich", "conversation_media", "conversation_running":
-                AGYRoot(downloader: downloader)
-            case "configuration":
-                AGYConfiguration()
-            case "workspace_picker":
-                NavigationStack {
-                    AGYWorkspacePicker()
-                }
-            case "diff_sheet":
-                NativeDiffSheet(stat: AGYSnapshotFixtures.sampleDiffStat)
-            case "files_picker":
-                AGYFiles(picking: true)
-            case "local_downloads":
-                NavigationStack {
-                    AGYLocalDownloads()
-                }
-            case "downloaded_preview":
-                NativeDownloadedFile(url: AGYSnapshotFixtures.sampleDownloadedURL())
-            case "limits":
-                NavigationStack {
-                    AGYLimitsView()
-                }
-            case "fullscreen_image":
-                NativeFullScreenImageViewer(image: AGYSnapshotFixtures.samplePreviewImage()) {}
-            default:
-                AGYRoot(downloader: downloader)
-            }
+        ZStack {
+            scenarioContent
+                .id(controller.generation)
+                .environmentObject(controller.store)
+                .environment(\.openURL, downloader.openURLAction)
+                .environment(\.nativeWorkspace, controller.store.cwd)
+                .environment(\.nativeSessionID, controller.store.selected?.id ?? "")
         }
-        .id(controller.generation)
-        .environmentObject(controller.store)
-        .environment(\.openURL, downloader.openURLAction)
-        .environment(\.nativeWorkspace, controller.store.cwd)
-        .environment(\.nativeSessionID, controller.store.selected?.id ?? "")
         .preferredColorScheme(controller.colorScheme)
         .onAppear {
             downloader.bind(controller.store)
@@ -152,6 +123,39 @@ struct AGYSnapshotHost: View {
         }
         .onOpenURL { url in
             controller.handle(url)
+        }
+    }
+
+    @ViewBuilder private var scenarioContent: some View {
+        switch controller.scenario {
+        case "connection":
+            AGYConnection()
+        case "home", "files", "history", "settings", "conversation_rich", "conversation_media", "conversation_running":
+            AGYRoot(downloader: downloader)
+        case "configuration":
+            AGYConfiguration()
+        case "workspace_picker":
+            NavigationStack {
+                AGYWorkspacePicker()
+            }
+        case "diff_sheet":
+            NativeDiffSheet(stat: AGYSnapshotFixtures.sampleDiffStat)
+        case "files_picker":
+            AGYFiles(picking: true)
+        case "local_downloads":
+            NavigationStack {
+                AGYLocalDownloads()
+            }
+        case "downloaded_preview":
+            NativeDownloadedFile(url: AGYSnapshotFixtures.sampleDownloadedURL())
+        case "limits":
+            NavigationStack {
+                AGYLimitsView()
+            }
+        case "fullscreen_image":
+            NativeFullScreenImageViewer(image: AGYSnapshotFixtures.samplePreviewImage()) {}
+        default:
+            AGYRoot(downloader: downloader)
         }
     }
 }
