@@ -3,15 +3,17 @@ import SwiftUI
 import UIKit
 
 struct AGYSnapshotLaunch {
+    let rawScenario: String
     let scenario: String
     let colorScheme: ColorScheme
+    let handshake: Bool
 
-    static func parse(_ raw: String, forceDark: Bool = false) -> AGYSnapshotLaunch {
+    static func parse(_ raw: String, forceDark: Bool = false, handshake: Bool = false) -> AGYSnapshotLaunch {
         let dark = raw.hasSuffix("_dark") || forceDark
         let base = raw
             .replacingOccurrences(of: "_dark", with: "")
             .replacingOccurrences(of: "_light", with: "")
-        return AGYSnapshotLaunch(scenario: base, colorScheme: dark ? .dark : .light)
+        return AGYSnapshotLaunch(rawScenario: raw, scenario: base, colorScheme: dark ? .dark : .light, handshake: handshake)
     }
 
     static var active: AGYSnapshotLaunch? {
@@ -19,32 +21,73 @@ struct AGYSnapshotLaunch {
         guard let idx = args.firstIndex(of: "-AGYSnapshotScenario"), idx + 1 < args.count else {
             return nil
         }
-        return parse(args[idx + 1], forceDark: args.contains("dark"))
+        return parse(
+            args[idx + 1],
+            forceDark: args.contains("dark"),
+            handshake: args.contains("-AGYSnapshotHandshake")
+        )
     }
 }
 
 @MainActor private final class AGYSnapshotController: ObservableObject {
+    @Published var rawScenario: String
     @Published var scenario: String
     @Published var colorScheme: ColorScheme
     @Published var store: AGYStore
     @Published var generation = 0
+    let handshake: Bool
+    private var lastCommand: String
 
     init(launch: AGYSnapshotLaunch) {
+        self.rawScenario = launch.rawScenario
         self.scenario = launch.scenario
         self.colorScheme = launch.colorScheme
+        self.handshake = launch.handshake
+        self.lastCommand = launch.rawScenario
         self.store = AGYSnapshotFixtures.makeStore(for: launch.scenario)
+    }
+
+    private var documentsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    func apply(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != lastCommand else { return }
+        lastCommand = trimmed
+        let next = AGYSnapshotLaunch.parse(trimmed, handshake: handshake)
+        rawScenario = next.rawScenario
+        scenario = next.scenario
+        colorScheme = next.colorScheme
+        store = AGYSnapshotFixtures.makeStore(for: next.scenario)
+        generation += 1
     }
 
     func handle(_ url: URL) {
         guard url.scheme == "agy", url.host == "snapshot",
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let raw = comps.queryItems?.first(where: { $0.name == "scenario" })?.value,
-              !raw.isEmpty else { return }
-        let next = AGYSnapshotLaunch.parse(raw)
-        scenario = next.scenario
-        colorScheme = next.colorScheme
-        store = AGYSnapshotFixtures.makeStore(for: next.scenario)
-        generation += 1
+              let raw = comps.queryItems?.first(where: { $0.name == "scenario" })?.value else { return }
+        apply(raw)
+    }
+
+    func pollHandshakeLoop() async {
+        guard handshake else { return }
+        let nextFile = documentsURL.appendingPathComponent("next_scenario.txt")
+        while !Task.isCancelled {
+            if let content = try? String(contentsOf: nextFile, encoding: .utf8) {
+                apply(content)
+            }
+            try? await Task.sleep(for: .milliseconds(180))
+        }
+    }
+
+    func markRendered(_ expectedGeneration: Int) async {
+        guard handshake else { return }
+        let settleMs = (scenario == "conversation_media" || scenario == "downloaded_preview") ? 2200 : 950
+        try? await Task.sleep(for: .milliseconds(settleMs))
+        guard generation == expectedGeneration else { return }
+        let readyFile = documentsURL.appendingPathComponent("ready_scenario.txt")
+        try? Data(rawScenario.utf8).write(to: readyFile, options: .atomic)
     }
 }
 
@@ -100,6 +143,12 @@ struct AGYSnapshotHost: View {
         }
         .onChange(of: controller.generation) { _, _ in
             downloader.bind(controller.store)
+        }
+        .task {
+            await controller.pollHandshakeLoop()
+        }
+        .task(id: controller.generation) {
+            await controller.markRendered(controller.generation)
         }
         .onOpenURL { url in
             controller.handle(url)
@@ -528,7 +577,7 @@ struct AGYSnapshotHost: View {
                     steps: [
                         AGYResponseStep(
                             index: 0,
-                            text: "后端 28 项单元测试全部通过，正在准备触发 iOS 26 原生归档构建。",
+                            text: "后端 51 项单元测试全部通过，正在准备触发 iOS 26 原生归档构建。",
                             thinking: "在执行打包脚本前需要先确认审批权限，避免未经授权写入构建目录。"
                         )
                     ],
@@ -597,20 +646,17 @@ struct AGYSnapshotHost: View {
     static func sampleDownloadedURL() -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("AGYSnapshotPreview", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("AGY-iOS26-Design-Report.txt")
+        let file = dir.appendingPathComponent("AGY-iOS26-Design-Report.md")
         let body = """
-        AGY for iPhone · iOS 26 Liquid Glass 设计与质量审查报告
-        ======================================================
+        # AGY for iPhone · iOS 26 升级报告
 
-        1. 全量界面已升级为原生 iOS 26 Liquid Glass 体系：
-           - 原生 Tab API + 滚动自动收起底部导航栏
-           - 悬浮 Liquid Glass 输入舱与互动胶囊按钮组
-           - 自适应光影渐变背景与语义色板（浅色 / 深色双模式）
+        ## 视觉与交互升级
 
-        2. 已修复的关键缺陷：
-           - Markdown [文字](URL) 超链接完整绑定及裸链接自动识别
-           - 文件页多按钮同行误触修复与交互式面包屑导航
-           - 审批卡片实时倒计时与过期自动禁用
+        - **原生 Liquid Glass 体系**：导航栏、悬浮输入舱、互动控制胶囊与滚动自动收起底部 TabBar 全面原生化。
+        - **Markdown 超链接绑定修复**：完整支持 `[文字](URL)`、带空格/括号/中文路径及裸链接识别，参考 [GitHub 仓库](https://github.com/ddyec/Agy-iPhone)。
+        - **即时文本预览**：Markdown、代码与日志支持深色模式自适应原生选择预览，PDF/Office 保留系统 Quick Look。
+
+        > 全部 15 类界面均已在真实 iOS 26 模拟器下完成浅色与深色双模式验证。
         """
         try? body.data(using: .utf8)?.write(to: file)
         return file
