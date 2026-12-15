@@ -35,25 +35,32 @@ struct NativeMessageRow: View, Equatable {
 
     private var userBubble: some View {
         HStack {
-            Spacer(minLength: 42)
+            Spacer(minLength: 44)
             VStack(alignment: .leading, spacing: 8) {
                 if isGuidance {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.turn.up.right").font(.caption2.weight(.semibold))
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.turn.up.right")
+                            .font(.caption2.weight(.bold))
                         Text("运行中补充引导")
+                            .font(.caption2.weight(.semibold))
                     }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(NativeTheme.accent)
+                    .foregroundStyle(NativeTheme.thinking)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(NativeTheme.thinking.opacity(0.14), in: Capsule())
                 }
                 NativeMessageMedia(message: message)
                 ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in content(block) }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(isGuidance ? NativeTheme.guidanceBubble : NativeTheme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .padding(.horizontal, 15)
+            .padding(.vertical, 11)
+            .background(
+                isGuidance ? NativeTheme.guidanceBubble : NativeTheme.userBubble,
+                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(isGuidance ? NativeTheme.accent.opacity(0.28) : NativeTheme.border, lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(isGuidance ? NativeTheme.guidanceBubbleBorder : NativeTheme.userBubbleBorder, lineWidth: 0.6)
             )
         }
     }
@@ -73,26 +80,33 @@ struct NativeMessageRow: View, Equatable {
                         }
                     }
                     ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in content(block) }
-                }.padding(.top, 6)
+                }
+                .padding(.top, 8)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     if running {
                         ProgressView().controlSize(.mini)
+                            .frame(width: 26, height: 26)
+                            .background(NativeTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else {
                         Image(systemName: failed ? "exclamationmark.triangle.fill" : brief.icon)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(failed ? .orange : NativeTheme.accent)
-                            .frame(width: 16)
+                            .foregroundStyle(failed ? NativeTheme.warning : NativeTheme.accent)
+                            .frame(width: 26, height: 26)
+                            .background((failed ? NativeTheme.warning : NativeTheme.accent).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(brief.action)
                                 .font(.footnote.weight(.semibold))
-                                .foregroundStyle(failed ? .orange : .primary)
+                                .foregroundStyle(failed ? NativeTheme.warning : .primary)
                             if failed {
                                 Text("失败")
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(NativeTheme.warning)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(NativeTheme.warning.opacity(0.14), in: Capsule())
                             }
                         }
                         if !brief.detail.isEmpty {
@@ -108,59 +122,83 @@ struct NativeMessageRow: View, Equatable {
             }
             .font(.callout)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(failed ? Color.orange.opacity(0.45) : NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 16, border: failed ? NativeTheme.warning.opacity(0.45) : NativeTheme.border)
     }
 
     private var assistantCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 NativeAGYLogo(size: 18)
+                    .frame(width: 26, height: 26)
+                    .background(NativeTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Text("AGY")
-                    .font(.footnote.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                if streaming { ProgressView().controlSize(.mini) }
+                if streaming {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("生成中")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(NativeTheme.accent)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(NativeTheme.accent.opacity(0.12), in: Capsule())
+                }
                 Spacer()
                 if !message.text.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = message.text
-                        copied = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copied = false
+                    HStack(spacing: 4) {
+                        Button {
+                            UIPasteboard.general.string = message.text
+                            withAnimation(NativeTheme.quickSpring) { copied = true }
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.6))
+                                withAnimation(NativeTheme.quickSpring) { copied = false }
+                            }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(copied ? NativeTheme.success : .secondary)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(width: 30, height: 30)
+                                .background(Color(uiColor: .tertiarySystemFill).opacity(0.7), in: Circle())
                         }
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(copied ? .green : .secondary)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("复制全文")
+                        .buttonStyle(.plain)
+                        .sensoryFeedback(.success, trigger: copied)
+                        .accessibilityLabel("复制全文")
 
-                    ShareLink(item: message.text) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
+                        ShareLink(item: message.text) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, height: 30)
+                                .background(Color(uiColor: .tertiarySystemFill).opacity(0.7), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("分享消息")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("分享消息")
                 }
             }
             NativeMessageMedia(message: message)
             ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in content(block) }
             if !message.value["errorMessage"].string.isEmpty {
-                NativeSelectableText(text: message.value["errorMessage"].string, style: .footnote, markdown: false, textColor: .systemRed)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(NativeTheme.danger)
+                        .padding(.top, 2)
+                    NativeSelectableText(text: message.value["errorMessage"].string, style: .footnote, markdown: false, textColor: .systemRed)
+                }
+                .padding(10)
+                .background(NativeTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 22)
     }
 
     @ViewBuilder private func content(_ block: WireValue) -> some View {
@@ -171,19 +209,28 @@ struct NativeMessageRow: View, Equatable {
             DisclosureGroup("思考过程") {
                 NativeMarkdown(text: block["thinking"].string, secondary: true, streaming: streaming).equatable()
                     .padding(.top, 4)
-            }.font(.callout)
+            }
+            .font(.callout)
         case "toolCall":
-            let brief = NativeConversationPresentation.toolBrief(name: block["name"].string.isEmpty ? block["toolName"].string : block["name"].string, parameters: block["arguments"])
+            let brief = NativeConversationPresentation.toolBrief(
+                name: block["name"].string.isEmpty ? block["toolName"].string : block["name"].string,
+                parameters: block["arguments"]
+            )
             DisclosureGroup {
-                NativeCodeBlock(language: "命令参数", code: block["rawInput"].string.isEmpty ? block["arguments"].pretty : block["rawInput"].string, collapsed: false)
-                    .padding(.top, 4)
+                NativeCodeBlock(
+                    language: "命令参数",
+                    code: block["rawInput"].string.isEmpty ? block["arguments"].pretty : block["rawInput"].string,
+                    collapsed: false
+                )
+                .padding(.top, 4)
             } label: {
                 Label(brief.combined, systemImage: brief.icon)
                     .font(.footnote.weight(.medium))
                     .lineLimit(1)
-            }.font(.callout)
+            }
+            .font(.callout)
         case "image":
-            EmptyView() // Image blocks are visible above collapsed tool details.
+            EmptyView()
         default:
             EmptyView()
         }
@@ -194,7 +241,7 @@ struct NativeMarkdown: View, Equatable {
     let text: String
     var secondary: Bool = false
     var streaming: Bool = false
-    @AppStorage("nativeOutputMode") private var outputMode = NativeOutputMode.original.rawValue
+    @AppStorage("nativeOutputMode") private var outputMode = NativeOutputMode.steps.rawValue
 
     static func == (lhs: NativeMarkdown, rhs: NativeMarkdown) -> Bool {
         lhs.secondary == rhs.secondary && lhs.streaming == rhs.streaming && lhs.text == rhs.text
@@ -258,7 +305,7 @@ struct NativeMarkdownTable: View {
                 guard column < row.count else { return 0 }
                 return estimatedWidth(row[column])
             }.max() ?? 0
-            return min(260, max(96, ceil(maxScore) + 24))
+            return min(260, max(92, ceil(maxScore) + 24))
         }
     }
 
@@ -273,12 +320,12 @@ struct NativeMarkdownTable: View {
                                 let cell = colIndex < cells.count ? cells[colIndex] : ""
                                 tableCellText(cell, isHeader: rowIndex == 0)
                                     .frame(width: widths[colIndex], alignment: .leading)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 9)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9.5)
 
                                 if colIndex + 1 < widths.count {
                                     Rectangle()
-                                        .fill(Color(uiColor: .separator).opacity(0.28))
+                                        .fill(Color(uiColor: .separator).opacity(0.24))
                                         .frame(width: 0.5)
                                 }
                             }
@@ -288,17 +335,17 @@ struct NativeMarkdownTable: View {
 
                         if rowIndex + 1 < rows.count {
                             Rectangle()
-                                .fill(Color(uiColor: .separator).opacity(0.32))
+                                .fill(Color(uiColor: .separator).opacity(0.28))
                                 .frame(height: 0.5)
                         }
                     }
                 }
             }
-            .background(Color(uiColor: .tertiarySystemFill).opacity(0.45))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(NativeTheme.codeSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(NativeTheme.border, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(NativeTheme.border, lineWidth: 0.6)
             )
             .reservesHorizontalSwipe()
         }
@@ -306,13 +353,14 @@ struct NativeMarkdownTable: View {
 
     private func rowBackground(for rowIndex: Int) -> Color {
         if rowIndex == 0 { return NativeTheme.accent.opacity(0.11) }
-        return rowIndex.isMultiple(of: 2) ? Color(uiColor: .tertiarySystemFill).opacity(0.55) : Color.clear
+        return rowIndex.isMultiple(of: 2) ? Color(uiColor: .tertiarySystemFill).opacity(0.45) : Color.clear
     }
 
     private func tableCellText(_ raw: String, isHeader: Bool) -> some View {
+        let normalized = NativeDownloadLinks.normalizedMarkdown(raw)
         let content: Text
         if let parsed = try? AttributedString(
-            markdown: NativeDownloadLinks.normalizedMarkdown(raw),
+            markdown: normalized,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
             content = Text(parsed)
@@ -322,6 +370,7 @@ struct NativeMarkdownTable: View {
         return content
             .font(isHeader ? .footnote.weight(.semibold) : .footnote)
             .foregroundStyle(isHeader ? Color.primary : Color.primary.opacity(0.92))
+            .tint(NativeTheme.accent)
             .multilineTextAlignment(.leading)
             .lineSpacing(2)
             .textSelection(.enabled)
@@ -359,51 +408,84 @@ struct NativeCodeBlock: View {
         _expanded = State(initialValue: !collapsed)
     }
 
+    private var lineCount: Int {
+        guard !code.isEmpty else { return 0 }
+        return code.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+    }
+
+    private var displayLanguage: String {
+        let clean = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "代码" : clean
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Button { expanded.toggle() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                        Text(language.isEmpty ? "代码" : language)
-                            .font(.caption.weight(.medium))
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(NativeTheme.cardSpring) {
+                        expanded.toggle()
                     }
-                    .foregroundStyle(.secondary)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Text(displayLanguage)
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("\(lineCount) 行")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
-                Button { wrap.toggle() } label: {
-                    Image(systemName: wrap ? "text.word.spacing" : "arrow.left.and.right")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
+                if expanded {
+                    Button { wrap.toggle() } label: {
+                        Image(systemName: wrap ? "text.word.spacing" : "arrow.left.and.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 26)
+                            .background(Color(uiColor: .tertiarySystemFill).opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(wrap ? "自动换行已开启，切换为横向滚动" : "开启自动换行")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(wrap ? "自动换行已开启，切换为横向滚动" : "开启自动换行")
 
                 Button {
                     UIPasteboard.general.string = code
-                    copied = true
+                    withAnimation(NativeTheme.quickSpring) { copied = true }
                     Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        copied = false
+                        try? await Task.sleep(for: .seconds(1.6))
+                        withAnimation(NativeTheme.quickSpring) { copied = false }
                     }
                 } label: {
-                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(copied ? .green : NativeTheme.accent)
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(copied ? "已复制" : "复制")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(copied ? NativeTheme.success : NativeTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background((copied ? NativeTheme.success : NativeTheme.accent).opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .sensoryFeedback(.success, trigger: copied)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(uiColor: .quaternarySystemFill))
+            .padding(.vertical, 8.5)
+            .background(NativeTheme.codeHeader)
 
             if expanded {
-                Divider().opacity(0.5)
+                Divider().opacity(0.45)
                 Group {
                     if wrap {
                         NativeSelectableText(text: code, style: .monospacedCallout, markdown: false, wraps: true)
@@ -411,15 +493,19 @@ struct NativeCodeBlock: View {
                     } else {
                         ScrollView(.horizontal) {
                             NativeSelectableText(text: code, style: .monospacedCallout, markdown: false, wraps: false)
-                        }.reservesHorizontalSwipe()
+                        }
+                        .reservesHorizontalSwipe()
                     }
                 }
                 .padding(12)
             }
         }
-        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .background(NativeTheme.codeSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(NativeTheme.border, lineWidth: 0.6)
+        )
     }
 }
 
@@ -430,7 +516,7 @@ private struct NativeHTMLPreviewCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "safari")
+                Image(systemName: "safari.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(NativeTheme.accent)
                 Text("HTML 实时渲染预览")
@@ -439,24 +525,30 @@ private struct NativeHTMLPreviewCard: View {
                 Spacer()
                 Button { fullScreen = true } label: {
                     Label("全屏交互", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption.weight(.medium))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(NativeTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(NativeTheme.accent.opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(uiColor: .quaternarySystemFill))
+            .background(NativeTheme.codeHeader)
 
-            Divider().opacity(0.5)
+            Divider().opacity(0.45)
 
             NativeSandboxedWebPreview(markup: html, isSVG: false, interactive: true)
                 .frame(maxWidth: .infinity)
-                .frame(height: 260)
+                .frame(height: 250)
                 .background(Color.white)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(NativeTheme.border, lineWidth: 0.6)
+        )
         .fullScreenCover(isPresented: $fullScreen) {
             NativeFullScreenWebViewer(title: "HTML 预览", markup: html, isSVG: false) {
                 fullScreen = false

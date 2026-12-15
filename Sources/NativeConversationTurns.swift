@@ -5,7 +5,9 @@ struct NativeConversationTurns: View {
     let turns: [NativeConversationTurn]
     let mode: NativeOutputMode
     var body: some View {
-        ForEach(turns) { turn in NativeTurnTimeline(turn: turn, mode: mode).equatable() }
+        ForEach(turns) { turn in
+            NativeTurnTimeline(turn: turn, mode: mode).equatable()
+        }
     }
 }
 
@@ -35,16 +37,15 @@ private struct NativeTurnTimeline: View, Equatable {
                 if mode != .conclusion {
                     runningProcess
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     ProgressView().controlSize(.small)
                     Text("AGY 正在思考与执行…")
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(NativeTheme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(NativeTheme.border, lineWidth: 0.5))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .glassEffect(.regular.tint(NativeTheme.accent.opacity(0.08)), in: Capsule())
             } else {
                 settledProcess
                 if !executionExpanded && !surfacedToolSVGs.isEmpty {
@@ -60,17 +61,23 @@ private struct NativeTurnTimeline: View, Equatable {
                 NativeEditedFilesCard(changes: fileChanges)
             }
             if !turn.running, turn.conclusion == nil, !turn.process.isEmpty {
-                Text("本轮未产生最终答复，可展开上方过程查看执行结果。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                    Text("本轮未产生最终答复，可展开上方过程查看执行结果。")
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: turn.running) { _, running in
             if !running {
-                thinkingExpanded = false
-                executionExpanded = false
+                withAnimation(NativeTheme.cardSpring) {
+                    thinkingExpanded = false
+                    executionExpanded = false
+                }
             }
         }
     }
@@ -107,35 +114,49 @@ private struct NativeTurnTimeline: View, Equatable {
                 if !thinkingMessages.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            thinkingExpanded.toggle()
+                            withAnimation(NativeTheme.cardSpring) {
+                                thinkingExpanded.toggle()
+                            }
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 Image(systemName: "brain")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.purple)
-                                Text(thinkingExpanded ? "收起思考过程" : "思考过程")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                if !thinkingExpanded, let first = thinkingMessages.first {
-                                    Text(firstLineExcerpt(first.text))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    .foregroundStyle(NativeTheme.thinking)
+                                    .frame(width: 26, height: 26)
+                                    .background(NativeTheme.thinking.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(thinkingExpanded ? "收起思考过程" : "思考过程")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text("\(thinkingMessages.count) 段")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(NativeTheme.thinking)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(NativeTheme.thinking.opacity(0.12), in: Capsule())
+                                    }
+                                    if !thinkingExpanded, let first = thinkingMessages.first {
+                                        Text(firstLineExcerpt(first.text))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
+
                                 Spacer(minLength: 4)
-                                Text("\(thinkingMessages.count) 段")
-                                    .font(.caption2)
+
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
                                     .foregroundStyle(.tertiary)
-                                Image(systemName: thinkingExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                    .rotationEffect(.degrees(thinkingExpanded ? 180 : 0))
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(NativeTheme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+                            .padding(.vertical, 9.5)
+                            .agyCard(cornerRadius: 15, fill: NativeTheme.surface.opacity(0.9))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AGYCardPressStyle(scale: 0.985))
 
                         if thinkingExpanded {
                             VStack(alignment: .leading, spacing: 8) {
@@ -143,7 +164,8 @@ private struct NativeTurnTimeline: View, Equatable {
                                     NativeThinkingCard(message: message, initiallyExpanded: true)
                                 }
                             }
-                            .padding(.leading, 4)
+                            .padding(.leading, 6)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                     }
                 }
@@ -151,21 +173,29 @@ private struct NativeTurnTimeline: View, Equatable {
                 if !executionSections.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            executionExpanded.toggle()
+                            withAnimation(NativeTheme.cardSpring) {
+                                executionExpanded.toggle()
+                            }
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "terminal")
+                            HStack(spacing: 10) {
+                                Image(systemName: "terminal.fill")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(NativeTheme.accent)
+                                    .frame(width: 26, height: 26)
+                                    .background(NativeTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(executionExpanded ? "收起执行记录" : "执行操作")
-                                            .font(.footnote.weight(.medium))
+                                            .font(.footnote.weight(.semibold))
                                             .foregroundStyle(.primary)
                                         if !toolMessages.isEmpty {
                                             Text("\(toolMessages.count) 项工具")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(NativeTheme.accent)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(NativeTheme.accent.opacity(0.12), in: Capsule())
                                         }
                                     }
                                     if !executionExpanded {
@@ -176,17 +206,19 @@ private struct NativeTurnTimeline: View, Equatable {
                                             .truncationMode(.tail)
                                     }
                                 }
+
                                 Spacer(minLength: 4)
-                                Image(systemName: executionExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
+
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
                                     .foregroundStyle(.tertiary)
+                                    .rotationEffect(.degrees(executionExpanded ? 180 : 0))
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(NativeTheme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+                            .padding(.vertical, 9.5)
+                            .agyCard(cornerRadius: 15, fill: NativeTheme.surface.opacity(0.9))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AGYCardPressStyle(scale: 0.985))
 
                         if executionExpanded {
                             VStack(alignment: .leading, spacing: 10) {
@@ -209,7 +241,8 @@ private struct NativeTurnTimeline: View, Equatable {
                                     }
                                 }
                             }
-                            .padding(.leading, 4)
+                            .padding(.leading, 6)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                     }
                 }
@@ -231,7 +264,7 @@ private struct NativeTurnTimeline: View, Equatable {
         let line = raw.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# *>-")) }
             .first { !$0.isEmpty } ?? ""
-        return line.count > 42 ? String(line.prefix(42)) + "…" : line
+        return line.count > 44 ? String(line.prefix(44)) + "…" : line
     }
 }
 
@@ -251,7 +284,9 @@ private struct NativeToolGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                expanded.toggle()
+                withAnimation(NativeTheme.cardSpring) {
+                    expanded.toggle()
+                }
             } label: {
                 HStack(spacing: 8) {
                     if active {
@@ -259,12 +294,12 @@ private struct NativeToolGroup: View {
                     } else {
                         Image(systemName: hasError ? "exclamationmark.triangle.fill" : "hammer.fill")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(hasError ? .orange : NativeTheme.accent)
+                            .foregroundStyle(hasError ? NativeTheme.warning : NativeTheme.accent)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("执行步骤 · \(section.messages.count) 项")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(hasError ? .orange : .primary)
+                            .foregroundStyle(hasError ? NativeTheme.warning : .primary)
                         if !expanded {
                             Text(NativeConversationPresentation.toolGroupPreview(section.messages))
                                 .font(.caption2)
@@ -273,13 +308,14 @@ private struct NativeToolGroup: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.vertical, 8.5)
+                .background(Color(uiColor: .tertiarySystemFill).opacity(0.85), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             }
             .buttonStyle(.plain)
 
@@ -312,20 +348,22 @@ private struct NativeToolActionRow: View, Equatable {
         let active = ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string)
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                showDetail.toggle()
+                withAnimation(NativeTheme.cardSpring) {
+                    showDetail.toggle()
+                }
             } label: {
                 HStack(spacing: 8) {
                     if active {
-                        ProgressView().controlSize(.mini).frame(width: 16)
+                        ProgressView().controlSize(.mini).frame(width: 18)
                     } else {
                         Image(systemName: failed ? "exclamationmark.triangle.fill" : brief.icon)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(failed ? .orange : NativeTheme.accent)
-                            .frame(width: 16)
+                            .foregroundStyle(failed ? NativeTheme.warning : NativeTheme.accent)
+                            .frame(width: 18)
                     }
                     Text(brief.action)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(failed ? .orange : .primary)
+                        .foregroundStyle(failed ? NativeTheme.warning : .primary)
                     if !brief.detail.isEmpty {
                         Text(brief.detail)
                             .font(.system(.caption, design: .monospaced))
@@ -340,10 +378,13 @@ private struct NativeToolActionRow: View, Equatable {
                     if failed {
                         Text("失败")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(NativeTheme.warning)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(NativeTheme.warning.opacity(0.14), in: Capsule())
                     }
                     Image(systemName: showDetail ? "chevron.up" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
@@ -381,11 +422,10 @@ private struct NativeToolActionRow: View, Equatable {
                 }
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(failed ? Color.orange.opacity(0.45) : NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 13, border: failed ? NativeTheme.warning.opacity(0.45) : NativeTheme.border)
     }
 }
 
@@ -402,27 +442,35 @@ private struct NativeThinkingCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "brain")
-                    .font(.caption2)
-                    .foregroundStyle(.purple)
-                Text("思考")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    Button(expanded ? "收起" : "展开") { expanded.toggle() }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(NativeTheme.accent)
+        HStack(alignment: .top, spacing: 10) {
+            Capsule()
+                .fill(NativeTheme.thinking.opacity(0.55))
+                .frame(width: 3)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "brain")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.thinking)
+                    Text("思考")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Button(expanded ? "收起" : "展开") {
+                            withAnimation(NativeTheme.cardSpring) { expanded.toggle() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.thinking)
+                    }
                 }
+                NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 15, fill: NativeTheme.surface.opacity(0.75))
     }
 }
 
@@ -432,45 +480,59 @@ private struct NativeSummaryCard: View {
     private var excerpt: String { NativeConversationPresentation.summaryExcerpt(message.text) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "text.bubble")
-                    .font(.caption2)
-                    .foregroundStyle(NativeTheme.accent)
-                Text("阶段进展")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    Button(expanded ? "收起" : "展开") { expanded.toggle() }
-                        .font(.caption2.weight(.medium))
+        HStack(alignment: .top, spacing: 10) {
+            Capsule()
+                .fill(NativeTheme.accent.opacity(0.55))
+                .frame(width: 3)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(NativeTheme.accent)
+                    Text("阶段进展")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Button(expanded ? "收起" : "展开") {
+                            withAnimation(NativeTheme.cardSpring) { expanded.toggle() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.accent)
+                    }
                 }
+                NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 15, fill: NativeTheme.surface.opacity(0.85))
     }
 }
 
-private struct NativeDiffBadge: View {
+struct NativeDiffBadge: View {
     let added: Int
     let removed: Int
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             if added > 0 {
                 Text("+\(added)")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(NativeTheme.success)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(NativeTheme.success.opacity(0.13), in: Capsule())
             }
             if removed > 0 {
                 Text("-\(removed)")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(NativeTheme.danger)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(NativeTheme.danger.opacity(0.13), in: Capsule())
             }
         }
     }
@@ -492,23 +554,28 @@ private struct NativeEditedFilesCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                expanded.toggle()
+                withAnimation(NativeTheme.cardSpring) {
+                    expanded.toggle()
+                }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.badge.gearshape")
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.badge.gearshape.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(NativeTheme.accent)
+                        .frame(width: 26, height: 26)
+                        .background(NativeTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     Text("已修改 \(changes.count) 个文件")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
                     NativeDiffBadge(added: totalAdded, removed: totalRemoved)
                     Spacer(minLength: 4)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -520,14 +587,11 @@ private struct NativeEditedFilesCard: View {
                         Button {
                             inspected = stat
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc.text")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 16)
-                                HStack(spacing: 5) {
+                            HStack(spacing: 10) {
+                                AGYFileIconBadge(name: stat.fileName, isDirectory: false, size: 28)
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(stat.fileName)
-                                        .font(.system(.footnote, design: .monospaced).weight(.medium))
+                                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     if !stat.directory.isEmpty {
@@ -547,24 +611,23 @@ private struct NativeEditedFilesCard: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9.5)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         if index + 1 < changes.count {
-                            Divider().padding(.leading, 37).opacity(0.4)
+                            Divider().padding(.leading, 52).opacity(0.4)
                         }
                     }
                 }
             }
         }
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 18)
         .sheet(item: $inspected) { stat in
             NativeDiffSheet(stat: stat)
         }
@@ -579,23 +642,23 @@ private struct NativeUnifiedDiffView: View {
         let content = ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(lines) { line in
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(String(line.kind))
-                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .font(.system(.caption, design: .monospaced).weight(.bold))
                             .foregroundStyle(prefixColor(for: line.kind))
-                            .frame(width: 12, alignment: .center)
+                            .frame(width: 14, alignment: .center)
                         Text(line.text.isEmpty ? " " : line.text)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(textColor(for: line.kind))
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(rowBackground(for: line.kind))
                 }
             }
-            .frame(minWidth: 260, alignment: .leading)
+            .frame(minWidth: 280, alignment: .leading)
         }
         .reservesHorizontalSwipe()
 
@@ -609,15 +672,18 @@ private struct NativeUnifiedDiffView: View {
                 content
             }
         }
-        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .background(NativeTheme.codeSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(NativeTheme.border, lineWidth: 0.6)
+        )
     }
 
     private func prefixColor(for kind: Character) -> Color {
         switch kind {
-        case "+": return .green
-        case "-": return .red
+        case "+": return NativeTheme.success
+        case "-": return NativeTheme.danger
         default: return .secondary
         }
     }
@@ -632,14 +698,14 @@ private struct NativeUnifiedDiffView: View {
 
     private func rowBackground(for kind: Character) -> Color {
         switch kind {
-        case "+": return Color.green.opacity(0.14)
-        case "-": return Color.red.opacity(0.14)
+        case "+": return NativeTheme.success.opacity(0.14)
+        case "-": return NativeTheme.danger.opacity(0.14)
         default: return .clear
         }
     }
 }
 
-private struct NativeDiffSheet: View {
+struct NativeDiffSheet: View {
     let stat: NativeFileDiffStat
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
@@ -651,23 +717,26 @@ private struct NativeDiffSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(stat.fileName)
-                                .font(.headline)
-                            Spacer()
-                            NativeDiffBadge(added: stat.added, removed: stat.removed)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 12) {
+                        AGYFileIconBadge(name: stat.fileName, isDirectory: false, size: 40)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                Text(stat.fileName)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Spacer()
+                                NativeDiffBadge(added: stat.added, removed: stat.removed)
+                            }
+                            Text(stat.path)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
-                        Text(stat.path)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                     }
-                    .padding(13)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+                    .agyCard(cornerRadius: 18)
 
                     if stat.lines.isEmpty {
                         ContentUnavailableView(
@@ -677,12 +746,17 @@ private struct NativeDiffSheet: View {
                         )
                         .padding(.top, 28)
                     } else {
-                        NativeUnifiedDiffView(lines: stat.lines)
+                        VStack(alignment: .leading, spacing: 8) {
+                            AGYSectionHeader(title: "变更对比", badge: "\(stat.lines.count) 行")
+                            NativeUnifiedDiffView(lines: stat.lines)
+                        }
                     }
                 }
                 .padding(16)
             }
-            .background(NativeTheme.canvas)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .background(NativeTheme.canvas.ignoresSafeArea())
             .navigationTitle("文件改动")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -690,14 +764,15 @@ private struct NativeDiffSheet: View {
                     if !stat.lines.isEmpty {
                         Button {
                             UIPasteboard.general.string = rawDiffText
-                            copied = true
+                            withAnimation(NativeTheme.quickSpring) { copied = true }
                             Task {
                                 try? await Task.sleep(for: .seconds(1.5))
-                                copied = false
+                                withAnimation(NativeTheme.quickSpring) { copied = false }
                             }
                         } label: {
                             Label(copied ? "已复制" : "复制 Diff", systemImage: copied ? "checkmark" : "doc.on.doc")
                         }
+                        .sensoryFeedback(.success, trigger: copied)
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {

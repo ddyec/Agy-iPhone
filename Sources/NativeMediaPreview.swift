@@ -60,56 +60,88 @@ private final class NativeMediaImageCache {
         VStack(alignment: .leading, spacing: 8) {
             if let image {
                 Button { fullScreen = true } label: {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 260, maxHeight: 280, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(NativeTheme.border, lineWidth: 0.5)
-                        )
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 280, maxHeight: 280, alignment: .leading)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(NativeTheme.border, lineWidth: 0.5)
+                            )
+
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(7)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .padding(8)
+                    }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AGYCardPressStyle(scale: 0.985))
                 .accessibilityLabel("点击全屏查看图片")
             } else if let resolvedSVG {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "paintbrush.pointed.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NativeTheme.thinking)
+                        Text("SVG 矢量预览")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button { fullScreen = true } label: {
+                            Label("全屏缩放", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(NativeTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(NativeTheme.codeHeader)
+
+                    Divider().opacity(0.45)
+
                     NativeSandboxedWebPreview(markup: resolvedSVG, isSVG: true, interactive: false)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 240)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(NativeTheme.border, lineWidth: 0.5)
-                        )
+                        .frame(height: 230)
+                        .background(Color.white)
                         .contentShape(Rectangle())
                         .onTapGesture { fullScreen = true }
-
-                    Button { fullScreen = true } label: {
-                        Label("全屏缩放查看 SVG", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(NativeTheme.accent)
-                    }
-                    .buttonStyle(.plain)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(NativeTheme.border, lineWidth: 0.5)
+                )
             } else if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在载入预览…").font(.caption).foregroundStyle(.secondary)
+                    Text("正在载入预览…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if failed {
                 Label("预览暂不可用，可下载原文件查看", systemImage: "photo.badge.exclamationmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
             }
 
             if let url {
                 Button { openURL(url) } label: {
-                    Label("保存或分享 " + url.lastPathComponent, systemImage: "arrow.down.circle")
-                        .font(.caption)
-                        .foregroundStyle(NativeTheme.accent)
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down.circle.fill")
+                        Text("保存或分享 " + url.lastPathComponent)
+                            .lineLimit(1)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NativeTheme.accent)
                 }
                 .buttonStyle(.plain)
             }
@@ -207,44 +239,68 @@ private final class NativeMediaImageCache {
     }
 }
 
-/// Native iOS full-screen photo viewer with fit-to-screen initial layout,
-/// pinch-to-zoom (1x–5x), double-tap zoom toggle, and share/save controls.
+/// Native iOS 26 full-screen photo viewer with Liquid Glass floating controls,
+/// fit-to-screen initial layout, pinch-to-zoom (1x–5x), and double-tap zoom.
 struct NativeFullScreenImageViewer: View {
     let image: UIImage
     let onClose: () -> Void
+    @State private var showChrome = true
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             Color.black.ignoresSafeArea()
 
-            NativeZoomableImageView(image: image, onSingleTap: onClose)
-                .ignoresSafeArea()
-
-            HStack {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(.ultraThinMaterial, in: Circle())
+            NativeZoomableImageView(image: image, onSingleTap: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showChrome.toggle()
                 }
-                .accessibilityLabel("关闭图片预览")
+            })
+            .ignoresSafeArea()
 
-                Spacer()
+            if showChrome {
+                VStack {
+                    GlassEffectContainer(spacing: 12) {
+                        HStack {
+                            Button(action: onClose) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                            .accessibilityLabel("关闭图片预览")
 
-                ShareLink(item: Image(uiImage: image), preview: SharePreview("图片", image: Image(uiImage: image))) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(.ultraThinMaterial, in: Circle())
+                            Spacer()
+
+                            ShareLink(item: Image(uiImage: image), preview: SharePreview("图片", image: Image(uiImage: image))) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                            .accessibilityLabel("分享或保存图片")
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+
+                    Spacer()
+
+                    Text("双指缩放 · 双击放大")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular, in: Capsule())
+                        .padding(.bottom, 22)
                 }
-                .accessibilityLabel("分享或保存图片")
+                .transition(.opacity)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
         }
-        .statusBarHidden(false)
+        .statusBarHidden(!showChrome)
         .preferredColorScheme(.dark)
     }
 }
@@ -369,6 +425,7 @@ struct NativeSandboxedWebPreview: UIViewRepresentable {
     let markup: String
     var isSVG: Bool = false
     var interactive: Bool = true
+    var darkCanvas: Bool = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -390,7 +447,7 @@ struct NativeSandboxedWebPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        let key = "\(isSVG):\(interactive):\(markup.hashValue)"
+        let key = "\(isSVG):\(interactive):\(darkCanvas):\(markup.hashValue)"
         guard context.coordinator.loadedKey != key else { return }
         context.coordinator.loadedKey = key
         webView.loadHTMLString(wrappedHTML(), baseURL: URL(string: "about:blank"))
@@ -402,6 +459,7 @@ struct NativeSandboxedWebPreview: UIViewRepresentable {
             : "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;"
 
         if isSVG {
+            let bg = darkCanvas ? "#14161B" : "#ffffff"
             return """
             <!doctype html>
             <html>
@@ -410,7 +468,7 @@ struct NativeSandboxedWebPreview: UIViewRepresentable {
             <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes">
             <meta http-equiv="Content-Security-Policy" content="\(csp)">
             <style>
-            html, body { margin: 0; padding: 12px; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: #ffffff; overflow: \(interactive ? "auto" : "hidden"); }
+            html, body { margin: 0; padding: 12px; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: \(bg); overflow: \(interactive ? "auto" : "hidden"); }
             svg { max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; }
             </style>
             </head>
@@ -453,14 +511,25 @@ struct NativeFullScreenWebViewer: View {
     let markup: String
     var isSVG: Bool = false
     let onClose: () -> Void
+    @State private var darkCanvas = false
 
     var body: some View {
         NavigationStack {
-            NativeSandboxedWebPreview(markup: markup, isSVG: isSVG, interactive: true)
-                .background(Color.white)
+            NativeSandboxedWebPreview(markup: markup, isSVG: isSVG, interactive: true, darkCanvas: darkCanvas)
+                .background(darkCanvas && isSVG ? Color(red: 0.08, green: 0.086, blue: 0.106) : Color.white)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if isSVG {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                darkCanvas.toggle()
+                            } label: {
+                                Image(systemName: darkCanvas ? "sun.max.fill" : "moon.fill")
+                            }
+                            .accessibilityLabel(darkCanvas ? "切换为浅色画布" : "切换为深色画布")
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成", action: onClose)
                     }

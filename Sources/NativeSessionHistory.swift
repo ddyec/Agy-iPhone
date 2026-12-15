@@ -7,13 +7,22 @@ enum NativeSessionHistory {
         var sessions: [PiSession]
     }
 
+    private static let fractionalParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let standardParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     static func date(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = parser.date(from: value) { return date }
-        parser.formatOptions = [.withInternetDateTime]
-        return parser.date(from: value)
+        if let date = fractionalParser.date(from: value) { return date }
+        return standardParser.date(from: value)
     }
 
     static func groups(_ sessions: [PiSession], search: String = "", now: Date = Date(), calendar: Calendar = .current) -> [Group] {

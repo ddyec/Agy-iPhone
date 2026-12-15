@@ -178,7 +178,8 @@ struct NativeComposerInput: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerTextView, context: Context) -> CGSize? {
-        let width = proposal.width ?? max(160, UIScreen.main.bounds.width - 120)
+        let fallback = max(160, (uiView.window?.windowScene?.screen.bounds.width ?? 393) - 120)
+        let width = proposal.width ?? fallback
         guard width.isFinite, width > 0 else { return nil }
         let lineHeight = (uiView.font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
         let verticalInset = uiView.textContainerInset.top + uiView.textContainerInset.bottom
@@ -224,7 +225,8 @@ struct NativeComposerInput: UIViewRepresentable {
         }
 
         func refreshScrollState(maxLines: Int) {
-            let width = bounds.width > 0 ? bounds.width : max(160, UIScreen.main.bounds.width - 120)
+            let fallback = max(160, (window?.windowScene?.screen.bounds.width ?? 393) - 120)
+            let width = bounds.width > 0 ? bounds.width : fallback
             let lineHeight = (font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
             let maxHeight = ceil(lineHeight * CGFloat(maxLines) + textContainerInset.top + textContainerInset.bottom)
             let fitting = sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))

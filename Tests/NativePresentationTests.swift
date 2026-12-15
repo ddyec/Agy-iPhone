@@ -116,6 +116,12 @@ import Foundation
         check(diffStats.count == 2, "Aggregate file diff stats per edited file")
         check(diffStats[0].fileName == "AGYApp.swift" && diffStats[0].added == 2 && diffStats[0].removed == 1, "Trim common prefix/suffix and count changed lines case-insensitively")
         check(diffStats[1].fileName == "NativeCore.swift" && diffStats[1].added == 5 && diffStats[1].removed == 2, "Fallback diff counts from toolOutput")
+        let normalizedSpacedLink = NativeDownloadLinks.normalizedMarkdown("请查看 [项目文档] (https://example.com/文档 说明.pdf)")
+        check(normalizedSpacedLink == "请查看 [项目文档](https://example.com/%E6%96%87%E6%A1%A3%20%E8%AF%B4%E6%98%8E.pdf)", "Normalize whitespace between ] and ( and percent-encode Unicode URL")
+        let normalizedParenLink = NativeDownloadLinks.normalizedMarkdown("[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))")
+        check(normalizedParenLink == "[Swift](<https://en.wikipedia.org/wiki/Swift_(programming_language)>)", "Wrap URLs containing parentheses in angle brackets for CommonMark")
+        check(NativeDownloadLinks.resolveLinkDestination("www.apple.com")?.absoluteString == "https://www.apple.com", "Prepend https scheme for www destinations")
+        check(NativeDownloadLinks.resolveLinkDestination("file:///home/ubuntu/AGYApp.swift#L10-L20")?.fragment == "L10-L20", "Preserve line-range fragments in file links")
         print("Passed \(checks) conversation presentation and download link checks")
     }
 }

@@ -27,6 +27,11 @@ struct AGYDraftAttachment: Identifiable {
 }
 
 @MainActor final class AGYStore: ObservableObject {
+    #if DEBUG
+    var snapshotMode = false
+    var snapshotMockListing: AGYFileListing?
+    var snapshotMockDownloads: [URL] = []
+    #endif
     @Published var tab = 0
     @Published var chatPath: [String] = []
     @Published var connected = false
@@ -181,6 +186,9 @@ struct AGYDraftAttachment: Identifiable {
     }
     var draftKey: String { "draft-" + (selected?.id ?? "new") }
     var storedURL: String {
+        #if DEBUG
+        if snapshotMode { return "https://agy.yectech.uk" }
+        #endif
         guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return "" }
         return c.url.absoluteString
     }
@@ -195,6 +203,11 @@ struct AGYDraftAttachment: Identifiable {
         if let data = SecureStore.read("pending-send") { pending = try? JSONDecoder().decode(PendingSend.self, from: data) }
     }
     var liveScope: String { AGYLiveActivity.scope(configurationScope) }
+    #if DEBUG
+    func setHomeConfigForSnapshot(_ config: AGYConfigurationMemory) {
+        homeConfig = config
+    }
+    #endif
     func updateLiveActivity() {
         guard connected, let selected else { liveActivity.pause(); return }
         liveActivity.update(selected, scope: liveScope, foreground: foreground, backgroundSync: backgroundID != .invalid)
@@ -207,6 +220,9 @@ struct AGYDraftAttachment: Identifiable {
         await select(id)
     }
     func restore() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return }
         await connect(c)
     }
@@ -574,6 +590,9 @@ struct AGYDraftAttachment: Identifiable {
         }
     }
     func refreshModels() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let api, !modelsLoading else { return }
         modelsLoading = true; let account = epoch
         defer { if account == epoch { modelsLoading = false } }
@@ -611,6 +630,9 @@ struct AGYDraftAttachment: Identifiable {
         } catch { self.error = error.localizedDescription }
     }
     func refreshLimits() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let api, !limitsLoading else { return }
         limitsLoading = true; limitsError = nil; let account = epoch
         defer { if account == epoch { limitsLoading = false } }
@@ -618,8 +640,9 @@ struct AGYDraftAttachment: Identifiable {
         catch { if account == epoch { limitsError = error.localizedDescription } }
     }
     func rename(_ s: AGYSession, name: String) async {
-        guard let api else { return }
-        do { let _: AGYSession = try await api.json("sessions/\(s.id)", method: "PATCH", body: .object(["name": .string(name)])); await reload(); if selected?.id == s.id { await select(s.id, enterConversation: !chatPath.isEmpty) } }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let api else { return }
+        do { let _: AGYSession = try await api.json("sessions/\(s.id)", method: "PATCH", body: .object(["name": .string(trimmed)])); await reload(); if selected?.id == s.id { await select(s.id, enterConversation: !chatPath.isEmpty) } }
         catch { self.error = error.localizedDescription }
     }
     func delete(_ s: AGYSession) async {
