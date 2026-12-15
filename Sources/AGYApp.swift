@@ -61,7 +61,6 @@ private enum AGYRelativeTime {
             if let snapshot = AGYSnapshotLaunch.active {
                 AGYSnapshotHost(launch: snapshot)
                     .tint(NativeTheme.accent)
-                    .preferredColorScheme(snapshot.colorScheme)
             } else {
                 productionRoot
             }
@@ -987,8 +986,21 @@ private struct AGYComposerDock: View {
             )
         }
         .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .padding(.top, 10)
         .padding(.bottom, 8)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: NativeTheme.canvas.opacity(0.0), location: 0.0),
+                    .init(color: NativeTheme.canvas.opacity(0.76), location: 0.22),
+                    .init(color: NativeTheme.canvas.opacity(0.94), location: 0.56),
+                    .init(color: NativeTheme.canvas.opacity(0.98), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        )
     }
 }
 
@@ -1214,13 +1226,13 @@ private struct AGYHomeContent: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .center, spacing: 14) {
-                NativeAGYLogo(size: 32)
-                    .frame(width: 52, height: 52)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 13) {
+                NativeAGYLogo(size: 30)
+                    .frame(width: 48, height: 48)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("今天想做些什么？")
                         .font(.title2.bold())
                         .tracking(-0.3)
@@ -1237,11 +1249,11 @@ private struct AGYHomeContent: View, Equatable {
             .padding(.top, 2)
 
             Button(action: onOpenConfiguration) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        AGYFileIconBadge(name: workspaceTitle, isDirectory: true, size: 40)
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(spacing: 11) {
+                        AGYFileIconBadge(name: workspaceTitle, isDirectory: true, size: 38)
 
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             Text(workspaceTitle)
                                 .font(.headline)
                                 .foregroundStyle(.primary)
@@ -1268,35 +1280,36 @@ private struct AGYHomeContent: View, Equatable {
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 7) {
+                        HStack(spacing: 6) {
                             AGYBadgePill(icon: "cpu", text: modelSummary, tint: NativeTheme.accent, prominent: true)
                             AGYBadgePill(icon: mode == "accept-edits" ? "hammer.fill" : "list.clipboard.fill", text: modeLabel, tint: NativeTheme.thinking)
                             AGYBadgePill(icon: approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill", text: approvalLabel, tint: approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
                         }
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 13)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .agyCard(cornerRadius: 22)
+                .agyCard(cornerRadius: 20)
             }
             .buttonStyle(AGYCardPressStyle())
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 AGYSectionHeader(title: "快速开始")
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                     ForEach(Self.quickActions) { item in
                         Button { onSelectPrompt(item.prompt) } label: {
-                            VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 10) {
                                 Image(systemName: item.icon)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(item.tint)
                                     .frame(width: 34, height: 34)
                                     .background(item.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 2.5) {
                                     Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     Text(item.subtitle)
@@ -1304,10 +1317,12 @@ private struct AGYHomeContent: View, Equatable {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
+                                Spacer(minLength: 0)
                             }
-                            .padding(13)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 11)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .agyCard(cornerRadius: 18)
+                            .agyCard(cornerRadius: 17)
                         }
                         .buttonStyle(AGYCardPressStyle())
                     }

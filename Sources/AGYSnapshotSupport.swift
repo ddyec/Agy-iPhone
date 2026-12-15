@@ -6,34 +6,59 @@ struct AGYSnapshotLaunch {
     let scenario: String
     let colorScheme: ColorScheme
 
-    static var active: AGYSnapshotLaunch? {
-        let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "-AGYSnapshotScenario"), idx + 1 < args.count else {
-            return nil
-        }
-        let raw = args[idx + 1]
-        let dark = raw.hasSuffix("_dark") || args.contains("dark")
+    static func parse(_ raw: String, forceDark: Bool = false) -> AGYSnapshotLaunch {
+        let dark = raw.hasSuffix("_dark") || forceDark
         let base = raw
             .replacingOccurrences(of: "_dark", with: "")
             .replacingOccurrences(of: "_light", with: "")
         return AGYSnapshotLaunch(scenario: base, colorScheme: dark ? .dark : .light)
     }
+
+    static var active: AGYSnapshotLaunch? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let idx = args.firstIndex(of: "-AGYSnapshotScenario"), idx + 1 < args.count else {
+            return nil
+        }
+        return parse(args[idx + 1], forceDark: args.contains("dark"))
+    }
+}
+
+@MainActor private final class AGYSnapshotController: ObservableObject {
+    @Published var scenario: String
+    @Published var colorScheme: ColorScheme
+    @Published var store: AGYStore
+    @Published var generation = 0
+
+    init(launch: AGYSnapshotLaunch) {
+        self.scenario = launch.scenario
+        self.colorScheme = launch.colorScheme
+        self.store = AGYSnapshotFixtures.makeStore(for: launch.scenario)
+    }
+
+    func handle(_ url: URL) {
+        guard url.scheme == "agy", url.host == "snapshot",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let raw = comps.queryItems?.first(where: { $0.name == "scenario" })?.value,
+              !raw.isEmpty else { return }
+        let next = AGYSnapshotLaunch.parse(raw)
+        scenario = next.scenario
+        colorScheme = next.colorScheme
+        store = AGYSnapshotFixtures.makeStore(for: next.scenario)
+        generation += 1
+    }
 }
 
 struct AGYSnapshotHost: View {
-    let launch: AGYSnapshotLaunch
-    @StateObject private var store: AGYStore
+    @StateObject private var controller: AGYSnapshotController
     @StateObject private var downloader = AGYDownloadCoordinator()
 
     init(launch: AGYSnapshotLaunch) {
-        self.launch = launch
-        let mockStore = AGYSnapshotFixtures.makeStore(for: launch.scenario)
-        _store = StateObject(wrappedValue: mockStore)
+        _controller = StateObject(wrappedValue: AGYSnapshotController(launch: launch))
     }
 
     var body: some View {
         Group {
-            switch launch.scenario {
+            switch controller.scenario {
             case "connection":
                 AGYConnection()
             case "home", "files", "history", "settings", "conversation_rich", "conversation_media", "conversation_running":
@@ -64,12 +89,20 @@ struct AGYSnapshotHost: View {
                 AGYRoot(downloader: downloader)
             }
         }
-        .environmentObject(store)
+        .id(controller.generation)
+        .environmentObject(controller.store)
         .environment(\.openURL, downloader.openURLAction)
-        .environment(\.nativeWorkspace, store.cwd)
-        .environment(\.nativeSessionID, store.selected?.id ?? "")
+        .environment(\.nativeWorkspace, controller.store.cwd)
+        .environment(\.nativeSessionID, controller.store.selected?.id ?? "")
+        .preferredColorScheme(controller.colorScheme)
         .onAppear {
-            downloader.bind(store)
+            downloader.bind(controller.store)
+        }
+        .onChange(of: controller.generation) { _, _ in
+            downloader.bind(controller.store)
+        }
+        .onOpenURL { url in
+            controller.handle(url)
         }
     }
 }
@@ -256,9 +289,7 @@ struct AGYSnapshotHost: View {
             store.tab = 0
             store.selected = nil
             store.chatPath = []
-            store.references = [
-                AGYFileEntry(name: "Sources/AGYApp.swift", path: "/home/ubuntu/test/AGY-iPhone/Sources/AGYApp.swift", directory: false, size: 64280, modified: now)
-            ]
+            store.references = []
         case "conversation_rich":
             store.connected = true
             store.tab = 0
@@ -276,6 +307,9 @@ struct AGYSnapshotHost: View {
             store.connection = "等待你审批"
             store.selected = runningSession
             store.chatPath = [runningSession.id]
+            store.references = [
+                AGYFileEntry(name: "Sources/AGYApp.swift", path: "/home/ubuntu/test/AGY-iPhone/Sources/AGYApp.swift", directory: false, size: 64280, modified: now)
+            ]
             store.draft = "优先跑一遍 NativePresentationTests 再打包"
         case "files":
             store.connected = true

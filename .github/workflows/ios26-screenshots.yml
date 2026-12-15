@@ -185,20 +185,40 @@ jobs:
             "fullscreen_image_light"
           )
 
+          xcrun simctl ui "$UDID" appearance light || true
+          xcrun simctl launch --terminate-running-process "$UDID" com.ddyec.agy-iphone -AGYSnapshotScenario "connection_light"
+          echo "Waiting 10s for initial cold launch render..."
+          sleep 10
+
+          PREV_OUT=""
           for SCENARIO in "${SCENARIOS[@]}"; do
             if [[ "$SCENARIO" == *_dark ]]; then
               xcrun simctl ui "$UDID" appearance dark || true
             else
               xcrun simctl ui "$UDID" appearance light || true
             fi
-            xcrun simctl launch --terminate-running-process "$UDID" com.ddyec.agy-iphone -AGYSnapshotScenario "$SCENARIO"
+            xcrun simctl openurl "$UDID" "agy://snapshot?scenario=${SCENARIO}" || true
             if [[ "$SCENARIO" == *media* || "$SCENARIO" == *downloaded_preview* ]]; then
-              sleep 4.0
+              sleep 3.5
             else
-              sleep 2.5
+              sleep 2.2
             fi
-            xcrun simctl io "$UDID" screenshot "screenshots/${SCENARIO}.png"
-            echo "Captured screenshots/${SCENARIO}.png"
+            OUT="screenshots/${SCENARIO}.png"
+            xcrun simctl io "$UDID" screenshot "$OUT"
+            SIZE=$(stat -f%z "$OUT" 2>/dev/null || echo 0)
+            SAME=0
+            if [ -n "$PREV_OUT" ] && cmp -s "$OUT" "$PREV_OUT"; then
+              SAME=1
+            fi
+            if [ "$SIZE" -lt 95000 ] || [ "$SAME" -eq 1 ]; then
+              echo "Fallback cold launch for $SCENARIO (size=$SIZE, same=$SAME)..."
+              xcrun simctl launch --terminate-running-process "$UDID" com.ddyec.agy-iphone -AGYSnapshotScenario "$SCENARIO"
+              sleep 6.5
+              xcrun simctl io "$UDID" screenshot "$OUT"
+              SIZE=$(stat -f%z "$OUT" 2>/dev/null || echo 0)
+            fi
+            PREV_OUT="$OUT"
+            echo "Captured $OUT ($SIZE bytes)"
           done
 
           ls -lh screenshots/

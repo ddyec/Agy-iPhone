@@ -18,10 +18,60 @@ struct NativeDownloadedFile: View {
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
+    private static let textPreviewExtensions: Set<String> = [
+        "txt", "md", "markdown", "json", "swift", "py", "js", "ts", "tsx", "jsx",
+        "yaml", "yml", "toml", "xml", "css", "sh", "bash", "zsh", "log", "csv", "plist", "ini", "conf"
+    ]
+
+    private var inlineTextPreview: (content: String, isMarkdown: Bool, isMonospaced: Bool)? {
+        let ext = url.pathExtension.lowercased()
+        guard Self.textPreviewExtensions.contains(ext) else { return nil }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0, size <= 512 * 1024,
+              let data = try? Data(contentsOf: url),
+              let content = String(data: data, encoding: .utf8) else { return nil }
+        let isMarkdown = ext == "md" || ext == "markdown"
+        let isCode = !isMarkdown && ext != "txt"
+        return (content, isMarkdown, isCode)
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if QLPreviewController.canPreview(url as NSURL) {
+                if let preview = inlineTextPreview {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                AGYFileIconBadge(name: url.lastPathComponent, isDirectory: false, size: 34)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(url.lastPathComponent)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(fileSizeText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .agyCard(cornerRadius: 16)
+
+                            NativeSelectableText(
+                                text: preview.content,
+                                style: preview.isMonospaced ? .monospacedCallout : .callout,
+                                markdown: preview.isMarkdown,
+                                richProse: preview.isMarkdown
+                            )
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agyCard(cornerRadius: 18)
+                        }
+                        .padding(16)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
+                    .background(NativeTheme.canvas.ignoresSafeArea())
+                } else if QLPreviewController.canPreview(url as NSURL) {
                     NativeQuickLook(url: url)
                 } else {
                     VStack(spacing: 16) {

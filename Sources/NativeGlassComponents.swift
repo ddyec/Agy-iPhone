@@ -161,8 +161,8 @@ struct AGYBadgePill: View {
                 .foregroundStyle(prominent ? tint : .primary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5.5)
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 5)
         .background(
             prominent ? tint.opacity(0.14) : Color(uiColor: .tertiarySystemFill),
             in: Capsule()
