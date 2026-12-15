@@ -10,8 +10,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify-and-screenshot:
-    runs-on: macos-26-intel
-    timeout-minutes: 35
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -21,8 +21,9 @@ jobs:
           bash scripts/check-local.sh
           swift scripts/prepare-icon.swift
 
-      - name: Select and boot iOS 26 iPhone Simulator
+      - name: Select iOS 26 iPhone Simulator
         run: |
+          xcrun simctl runtime list || true
           python3 - <<'PY' > sim.env
           import json, subprocess, sys
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
@@ -53,20 +54,8 @@ jobs:
           print(f"DEVICE_RUNTIME={runtime}")
           PY
           cat sim.env
-          UDID=$(grep '^DEVICE_UDID=' sim.env | cut -d= -f2)
           cat sim.env >> "$GITHUB_ENV"
           rm -f sim.env
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl status_bar "$UDID" override \
-            --time 9:41 \
-            --dataNetwork wifi \
-            --wifiMode active \
-            --wifiBars 3 \
-            --cellularMode active \
-            --cellularBars 4 \
-            --batteryState charged \
-            --batteryLevel 100 || true
 
       - name: Build AGY for iOS 26 Simulator
         run: |
@@ -80,11 +69,33 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Capture all screen screenshots on iOS 26 Simulator
+      - name: Boot iOS 26 Simulator and capture all screen screenshots
         run: |
+          UDID="${{ env.DEVICE_UDID }}"
+          xcrun simctl shutdown all || true
+          xcrun simctl boot "$UDID" || true
+          python3 - <<'PY' "$UDID"
+          import subprocess, sys, time
+          udid = sys.argv[1]
+          try:
+              subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180, check=False)
+          except subprocess.TimeoutExpired:
+              print("WARNING: bootstatus reached 180s timeout; continuing after SpringBoard warmup", flush=True)
+              time.sleep(5)
+          PY
+          xcrun simctl status_bar "$UDID" override \
+            --time 9:41 \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
           APP_PATH=$(find build/SimDerivedData/Build/Products -maxdepth 2 -name "AGY.app" | head -n 1)
           echo "Installing $APP_PATH"
-          xcrun simctl install "${{ env.DEVICE_UDID }}" "$APP_PATH"
+          xcrun simctl install "$UDID" "$APP_PATH"
           mkdir -p screenshots
 
           SCENARIOS=(
@@ -116,22 +127,22 @@ jobs:
 
           for SCENARIO in "${SCENARIOS[@]}"; do
             if [[ "$SCENARIO" == *_dark ]]; then
-              xcrun simctl ui "${{ env.DEVICE_UDID }}" appearance dark || true
+              xcrun simctl ui "$UDID" appearance dark || true
             else
-              xcrun simctl ui "${{ env.DEVICE_UDID }}" appearance light || true
+              xcrun simctl ui "$UDID" appearance light || true
             fi
-            xcrun simctl launch --terminate-running-process "${{ env.DEVICE_UDID }}" com.ddyec.agy-iphone -AGYSnapshotScenario "$SCENARIO"
+            xcrun simctl launch --terminate-running-process "$UDID" com.ddyec.agy-iphone -AGYSnapshotScenario "$SCENARIO"
             if [[ "$SCENARIO" == *media* || "$SCENARIO" == *downloaded_preview* ]]; then
               sleep 3.5
             else
-              sleep 2.2
+              sleep 2.0
             fi
-            xcrun simctl io "${{ env.DEVICE_UDID }}" screenshot "screenshots/${SCENARIO}.png"
+            xcrun simctl io "$UDID" screenshot "screenshots/${SCENARIO}.png"
             echo "Captured screenshots/${SCENARIO}.png"
           done
 
           ls -lh screenshots/
-          xcrun simctl shutdown "${{ env.DEVICE_UDID }}" || true
+          xcrun simctl shutdown "$UDID" || true
 
       - name: Publish screenshots to temporary review branch
         if: github.ref_name == 'feat/ios26-ui'
