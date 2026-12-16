@@ -406,8 +406,6 @@ struct AGYChat: View {
                 modelSummary: homeModelSummary,
                 mode: homeMode,
                 approvalMode: homeApprovalMode,
-                connectionLabel: store.connection,
-                statusColor: homeStatusColor,
                 error: store.selected == nil ? store.error : nil,
                 pendingSessionID: store.pending?.sessionID,
                 busy: store.busy,
@@ -428,9 +426,8 @@ struct AGYChat: View {
                 onRetryPending: { Task { await store.retryPending() } }
             )
             .equatable()
-            .padding(.horizontal, 16)
             .padding(.top, 10)
-            .padding(.bottom, 22)
+            .padding(.bottom, 18)
         }
         .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .top)
@@ -441,6 +438,7 @@ struct AGYChat: View {
                 outputMode: $outputMode,
                 activeInbox: [],
                 running: false,
+                showQuickBar: false,
                 onOpenFiles: openFilesPicker,
                 onOpenConfiguration: { showConfiguration = true },
                 onPickPhotos: { startAttachmentPicker(.photos) },
@@ -451,7 +449,7 @@ struct AGYChat: View {
         .background(
             ZStack(alignment: .top) {
                 NativeTheme.canvas.ignoresSafeArea()
-                AGYAmbientBackdrop(height: 240, intensity: 0.85)
+                AGYAmbientBackdrop(height: 300, intensity: 1.0)
             }
         )
         .navigationTitle("AGY")
@@ -465,21 +463,19 @@ struct AGYChat: View {
             }
             ToolbarItem(placement: .principal) {
                 Button { showConfiguration = true } label: {
-                    VStack(spacing: 1) {
+                    HStack(spacing: 6) {
+                        AGYStatusDot(color: homeStatusColor, pulsing: homeStatusColor == NativeTheme.success, size: 6)
                         Text("AGY")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(homeStatusColor)
-                                .frame(width: 6, height: 6)
-                            Text(homeModelSummary)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        Text("·")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.tertiary)
+                        Text(store.connection)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                     }
+                    .lineLimit(1)
                 }
                 .buttonStyle(.plain)
             }
@@ -737,6 +733,7 @@ private struct AGYComposerDock: View {
     @Binding var outputMode: String
     let activeInbox: [AGYInboxItem]
     let running: Bool
+    var showQuickBar: Bool = true
     let onOpenFiles: () -> Void
     let onOpenConfiguration: () -> Void
     let onPickPhotos: () -> Void
@@ -894,74 +891,76 @@ private struct AGYComposerDock: View {
                 .glassEffect(.regular, in: Capsule())
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 7) {
-                        Button(action: onOpenFiles) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "at")
-                                    .font(.caption2.weight(.bold))
-                                Text("引用文件")
-                                    .lineLimit(1)
+            if showQuickBar {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 7) {
+                            Button(action: onOpenFiles) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "at")
+                                        .font(.caption2.weight(.bold))
+                                    Text("引用文件")
+                                        .lineLimit(1)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NativeTheme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NativeTheme.accent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .disabled(store.busy || store.pending != nil)
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                            .disabled(store.busy || store.pending != nil)
 
-                        Button(action: onOpenConfiguration) {
-                            HStack(spacing: 4) {
-                                Image(systemName: store.approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(store.approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
-                                Text(store.approvalMode == "turbo" ? "Turbo" : store.approvalMode == "review" ? "逐项审批" : "旧版策略")
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                            Button(action: onOpenConfiguration) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: store.approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(store.approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
+                                    Text(store.approvalMode == "turbo" ? "Turbo" : store.approvalMode == "review" ? "逐项审批" : "旧版策略")
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Capsule())
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: Capsule())
 
-                        if running && store.steeringReady && store.approvalMode != "legacy" {
-                            AGYBtwPillButton(
-                                composer: store.composer,
-                                disabled: store.busy || store.pending != nil
-                            ) {
-                                focused = false
-                                store.composer.dismissKeyboard()
-                                Task { await store.btw() }
+                            if running && store.steeringReady && store.approvalMode != "legacy" {
+                                AGYBtwPillButton(
+                                    composer: store.composer,
+                                    disabled: store.busy || store.pending != nil
+                                ) {
+                                    focused = false
+                                    store.composer.dismissKeyboard()
+                                    Task { await store.btw() }
+                                }
                             }
-                        }
 
-                        Menu {
-                            Picker("输出展示", selection: $outputMode) {
-                                ForEach(NativeOutputMode.allCases) { Text($0.title).tag($0.rawValue) }
+                            Menu {
+                                Picker("输出展示", selection: $outputMode) {
+                                    ForEach(NativeOutputMode.allCases) { Text($0.title).tag($0.rawValue) }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "list.bullet.indent")
+                                        .font(.caption2)
+                                    Text(NativeOutputMode(rawValue: outputMode)?.title ?? "思考与执行")
+                                        .lineLimit(1)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "list.bullet.indent")
-                                    .font(.caption2)
-                                Text(NativeOutputMode(rawValue: outputMode)?.title ?? "思考与执行")
-                                    .lineLimit(1)
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .glassEffect(.regular.interactive(), in: Capsule())
                         }
-                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
             }
 
@@ -993,14 +992,14 @@ private struct AGYComposerDock: View {
             )
         }
         .padding(.horizontal, 12)
-        .padding(.top, 10)
+        .padding(.top, showQuickBar ? 14 : 10)
         .padding(.bottom, 8)
         .background(
             LinearGradient(
                 stops: [
                     .init(color: NativeTheme.canvas.opacity(0.0), location: 0.0),
-                    .init(color: NativeTheme.canvas.opacity(0.84), location: 0.20),
-                    .init(color: NativeTheme.canvas.opacity(0.96), location: 0.50),
+                    .init(color: NativeTheme.canvas.opacity(0.92), location: 0.24),
+                    .init(color: NativeTheme.canvas, location: 0.56),
                     .init(color: NativeTheme.canvas, location: 1.0)
                 ],
                 startPoint: .top,
@@ -1145,13 +1144,48 @@ private struct AGYComposerInputRow: View {
     }
 }
 
+private enum AGYQuickActionKind {
+    case prompt(String)
+    case files
+    case photos
+}
+
 private struct AGYQuickActionItem: Identifiable {
     let id: String
     let icon: String
     let tint: Color
     let title: String
     let subtitle: String
-    let prompt: String
+    let kind: AGYQuickActionKind
+}
+
+private struct AGYHomeHeroEmblem: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            NativeTheme.heroGlowBlue.opacity(colorScheme == .dark ? 0.36 : 0.20),
+                            NativeTheme.heroGlowViolet.opacity(colorScheme == .dark ? 0.18 : 0.08),
+                            .clear
+                        ],
+                        center: .center,
+                        startRadius: 4,
+                        endRadius: 56
+                    )
+                )
+                .frame(width: 112, height: 112)
+                .allowsHitTesting(false)
+
+            NativeAGYLogo(size: 32)
+                .frame(width: 58, height: 58)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+        }
+        .frame(height: 68)
+    }
 }
 
 private struct AGYHomeContent: View, Equatable {
@@ -1161,8 +1195,6 @@ private struct AGYHomeContent: View, Equatable {
     let modelSummary: String
     let mode: String
     let approvalMode: String
-    let connectionLabel: String
-    let statusColor: Color
     let error: String?
     let pendingSessionID: String?
     let busy: Bool
@@ -1181,7 +1213,6 @@ private struct AGYHomeContent: View, Equatable {
             && lhs.modelSummary == rhs.modelSummary
             && lhs.mode == rhs.mode
             && lhs.approvalMode == rhs.approvalMode
-            && lhs.connectionLabel == rhs.connectionLabel
             && lhs.error == rhs.error
             && lhs.pendingSessionID == rhs.pendingSessionID
             && lhs.busy == rhs.busy
@@ -1194,7 +1225,7 @@ private struct AGYHomeContent: View, Equatable {
             tint: .blue,
             title: "梳理项目架构",
             subtitle: "目录结构与核心职责",
-            prompt: "查看当前目录，梳理项目结构与关键模块职责"
+            kind: .prompt("查看当前目录，梳理项目结构与关键模块职责")
         ),
         AGYQuickActionItem(
             id: "debug",
@@ -1202,7 +1233,7 @@ private struct AGYHomeContent: View, Equatable {
             tint: .orange,
             title: "排查与修复问题",
             subtitle: "定位根因并给出方案",
-            prompt: "帮我排查一个问题，先定位根因再给出修改方案"
+            kind: .prompt("帮我排查一个问题，先定位根因再给出修改方案")
         ),
         AGYQuickActionItem(
             id: "design",
@@ -1210,7 +1241,7 @@ private struct AGYHomeContent: View, Equatable {
             tint: .purple,
             title: "绘制 SVG 与界面",
             subtitle: "矢量图示或界面原型",
-            prompt: "根据当前项目绘制一张清晰的架构 SVG 示意图，让我直接在对话中预览"
+            kind: .prompt("根据当前项目绘制一张清晰的架构 SVG 示意图，让我直接在对话中预览")
         ),
         AGYQuickActionItem(
             id: "verify",
@@ -1218,7 +1249,23 @@ private struct AGYHomeContent: View, Equatable {
             tint: .green,
             title: "检查改动与验证",
             subtitle: "查看状态并运行测试",
-            prompt: "检查当前的 git 状态与最近改动，并运行必要的验证"
+            kind: .prompt("检查当前的 git 状态与最近改动，并运行必要的验证")
+        ),
+        AGYQuickActionItem(
+            id: "files",
+            icon: "at",
+            tint: NativeTheme.accent,
+            title: "引用工作区文件",
+            subtitle: "选取源码作为上下文",
+            kind: .files
+        ),
+        AGYQuickActionItem(
+            id: "photos",
+            icon: "photo.on.rectangle.angled",
+            tint: .indigo,
+            title: "附上截图提问",
+            subtitle: "导入界面截图定位问题",
+            kind: .photos
         )
     ]
 
@@ -1235,162 +1282,148 @@ private struct AGYHomeContent: View, Equatable {
         approvalMode == "turbo" ? "Turbo 自动" : approvalMode == "review" ? "逐项审批" : "旧版策略"
     }
 
+    private func trigger(_ item: AGYQuickActionItem) {
+        switch item.kind {
+        case .prompt(let text): onSelectPrompt(text)
+        case .files: onOpenFiles()
+        case .photos: onPickPhotos()
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 13) {
-                NativeAGYLogo(size: 30)
-                    .frame(width: 48, height: 48)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        VStack(alignment: .leading, spacing: 22) {
+            // Centered spatial Hero with luminous glass emblem & unified workspace/model switcher
+            VStack(spacing: 12) {
+                AGYHomeHeroEmblem()
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("今天想做些什么？")
-                        .font(.title2.bold())
-                        .tracking(-0.3)
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 6) {
-                        AGYStatusDot(color: statusColor, pulsing: statusColor == NativeTheme.success, size: 6)
-                        Text(connectionLabel)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 2)
+                Text("今天想做些什么？")
+                    .font(.system(size: 27, weight: .bold))
+                    .tracking(-0.5)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
 
-            Button(action: onOpenConfiguration) {
-                VStack(alignment: .leading, spacing: 11) {
-                    HStack(spacing: 11) {
-                        AGYFileIconBadge(name: workspaceTitle, isDirectory: true, size: 38)
-
-                        VStack(alignment: .leading, spacing: 2.5) {
-                            Text(workspaceTitle)
-                                .font(.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(cwd.isEmpty ? "点击选择服务器工作目录" : cwd)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer(minLength: 6)
-
-                        HStack(spacing: 3) {
-                            Text("配置")
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NativeTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(NativeTheme.accent.opacity(0.12), in: Capsule())
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            AGYBadgePill(icon: "cpu", text: modelSummary, tint: NativeTheme.accent, prominent: true)
-                            AGYBadgePill(icon: mode == "accept-edits" ? "hammer.fill" : "list.clipboard.fill", text: modeLabel, tint: NativeTheme.thinking)
-                            AGYBadgePill(icon: approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill", text: approvalLabel, tint: approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
-                        }
-                    }
-                }
-                .padding(.horizontal, 15)
-                .padding(.vertical, 13)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .agyCard(cornerRadius: 20)
-            }
-            .buttonStyle(AGYCardPressStyle())
-
-            VStack(alignment: .leading, spacing: 9) {
-                AGYSectionHeader(title: "快速开始")
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    ForEach(Self.quickActions) { item in
-                        Button { onSelectPrompt(item.prompt) } label: {
-                            HStack(alignment: .center, spacing: 10) {
-                                Image(systemName: item.icon)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(item.tint)
-                                    .frame(width: 34, height: 34)
-                                    .background(item.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 2.5) {
-                                    Text(item.title)
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(item.subtitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
+                VStack(spacing: 8) {
+                    Button(action: onOpenConfiguration) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NativeTheme.accent)
+                                Text(workspaceTitle)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 11)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .agyCard(cornerRadius: 17)
-                        }
-                        .buttonStyle(AGYCardPressStyle())
-                    }
-                }
 
-                HStack(spacing: 10) {
-                    Button(action: onOpenFiles) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "at")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(NativeTheme.accent)
-                                .frame(width: 26, height: 26)
-                                .background(NativeTheme.accent.opacity(0.12), in: Circle())
-                            Text("引用工作区文件")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
+                            Circle()
+                                .fill(Color(uiColor: .tertiaryLabel))
+                                .frame(width: 3, height: 3)
+
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(NativeTheme.thinking)
+                                Text(modelSummary)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.tertiary)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity)
-                        .agyCard(cornerRadius: 15)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
                     }
-                    .buttonStyle(AGYCardPressStyle())
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: Capsule())
 
-                    Button(action: onPickPhotos) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "photo.on.rectangle.angled")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(NativeTheme.thinking)
-                                .frame(width: 26, height: 26)
-                                .background(NativeTheme.thinking.opacity(0.13), in: Circle())
-                            Text("附上截图提问")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
+                    Button(action: onOpenConfiguration) {
+                        HStack(spacing: 10) {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == "accept-edits" ? "hammer.fill" : "list.clipboard.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(NativeTheme.thinking)
+                                Text(modeLabel)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("·")
                                 .foregroundStyle(.tertiary)
+                            HStack(spacing: 4) {
+                                Image(systemName: approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
+                                Text(approvalLabel)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity)
-                        .agyCard(cornerRadius: 15)
+                        .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(AGYCardPressStyle())
+                    .buttonStyle(.plain)
                 }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+
+            // Edge-to-edge snap-scrolling editorial inspiration deck
+            VStack(alignment: .leading, spacing: 10) {
+                AGYSectionHeader(title: "快速开始")
+                    .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Self.quickActions) { item in
+                            Button { trigger(item) } label: {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    HStack(alignment: .top) {
+                                        Image(systemName: item.icon)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(item.tint)
+                                            .frame(width: 34, height: 34)
+                                            .background(item.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                    .strokeBorder(item.tint.opacity(0.20), lineWidth: 0.5)
+                                            )
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+
+                                    Spacer(minLength: 10)
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(item.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(13)
+                                .frame(width: 162, height: 106, alignment: .leading)
+                                .agyCard(cornerRadius: 20)
+                            }
+                            .buttonStyle(AGYCardPressStyle())
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, 16, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollClipDisabled()
             }
 
             if !recentSessions.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     AGYSectionHeader(
-                        title: "继续最近对话",
+                        title: "最近对话",
                         actionTitle: totalSessionCount > recentSessions.count ? "全部 \(totalSessionCount) 条" : nil,
                         action: totalSessionCount > recentSessions.count ? onOpenHistory : nil
                     )
@@ -1402,22 +1435,30 @@ private struct AGYHomeContent: View, Equatable {
                                     Image(systemName: session.running ? "bolt.horizontal.circle.fill" : "bubble.left.and.text.bubble.right.fill")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(session.running ? NativeTheme.accent : .secondary)
-                                        .frame(width: 34, height: 34)
-                                        .background((session.running ? NativeTheme.accent : Color.secondary).opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .symbolEffect(.pulse, isActive: session.running)
+                                        .frame(width: 36, height: 36)
+                                        .background((session.running ? NativeTheme.accent : Color.secondary).opacity(0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: 3.5) {
                                         HStack(spacing: 6) {
                                             Text(session.name.isEmpty ? "未命名对话" : session.name)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
                                             if session.running {
-                                                Text("运行中")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(NativeTheme.accent)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(NativeTheme.accent.opacity(0.13), in: Capsule())
+                                                HStack(spacing: 4) {
+                                                    Circle()
+                                                        .fill(NativeTheme.accent)
+                                                        .frame(width: 5, height: 5)
+                                                    Text("运行中")
+                                                        .lineLimit(1)
+                                                }
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(NativeTheme.accent)
+                                                .padding(.horizontal, 6.5)
+                                                .padding(.vertical, 2)
+                                                .background(NativeTheme.accent.opacity(0.13), in: Capsule())
+                                                .fixedSize(horizontal: true, vertical: false)
                                             }
                                         }
                                         HStack(spacing: 5) {
@@ -1445,16 +1486,18 @@ private struct AGYHomeContent: View, Equatable {
                             .buttonStyle(.plain)
 
                             if index + 1 < recentSessions.count {
-                                Divider().padding(.leading, 60).opacity(0.45)
+                                Divider().padding(.leading, 62).opacity(0.42)
                             }
                         }
                     }
-                    .agyCard(cornerRadius: 20)
+                    .agyCard(cornerRadius: 22)
                 }
+                .padding(.horizontal, 16)
             }
 
             if let issue = error {
                 AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: NativeTheme.danger, uiColor: .systemRed)
+                    .padding(.horizontal, 16)
             }
 
             if let pendingSessionID {
@@ -1464,6 +1507,7 @@ private struct AGYHomeContent: View, Equatable {
                     onSelectSession: onSelectSession,
                     onRetryPending: onRetryPending
                 )
+                .padding(.horizontal, 16)
             }
         }
     }
@@ -2127,7 +2171,7 @@ struct AGYHistory: View {
                                             HStack(spacing: 6) {
                                                 Text(s.name.isEmpty ? "未命名对话" : s.name)
                                                     .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
+                                                    .foregroundStyle(NativeTheme.text)
                                                     .lineLimit(2)
                                                 if s.running {
                                                     Text("运行中")
@@ -2164,7 +2208,9 @@ struct AGYHistory: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
                                 }
+                                .tint(.primary)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button("删除", role: .destructive) { deleting = s }
                                         .disabled(s.running)

@@ -250,7 +250,7 @@ struct AGYLocalDownloads: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(file.lastPathComponent)
                                         .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(NativeTheme.text)
                                         .lineLimit(2)
                                     Text(AGYFilePresentation.metadataLine(
                                         directory: false,
@@ -267,7 +267,9 @@ struct AGYLocalDownloads: View {
                                     .foregroundStyle(.tertiary)
                             }
                             .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                         }
+                        .tint(.primary)
                         .swipeActions(edge: .trailing) {
                             Button("删除", role: .destructive) {
                                 deleteFile(file)
