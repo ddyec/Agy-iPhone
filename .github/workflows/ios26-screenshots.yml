@@ -1,7 +1,5 @@
 name: AGY iOS 26 Screenshots & Verify
 on:
-  push:
-    branches: [feat/ios26-ui]
   workflow_dispatch:
 permissions:
   contents: write

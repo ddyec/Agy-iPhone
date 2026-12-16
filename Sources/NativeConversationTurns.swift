@@ -24,6 +24,8 @@ private struct NativeTurnTimeline: View, Equatable {
     private var sections: [NativeProcessSection] { turn.sections }
     private var thinkingMessages: [ChatMessage] { turn.thinkingMessages }
     private var executionSections: [NativeProcessSection] { turn.executionSections }
+    private var guidanceMessages: [ChatMessage] { sections.filter { $0.kind == .guidance }.flatMap(\.messages) }
+    private var nonGuidanceExecutionSections: [NativeProcessSection] { executionSections.filter { $0.kind != .guidance } }
     private var toolMessages: [ChatMessage] { turn.toolMessages }
     private var fileChanges: [NativeFileDiffStat] { turn.fileChanges }
     private var surfacedToolSVGs: [String] { turn.surfacedToolSVGs }
@@ -36,6 +38,12 @@ private struct NativeTurnTimeline: View, Equatable {
             if turn.running {
                 if mode != .conclusion {
                     runningProcess
+                } else if !guidanceMessages.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(guidanceMessages) { message in
+                            NativeMessageRow(message: message).equatable().id(message.id)
+                        }
+                    }
                 }
                 HStack(spacing: 9) {
                     ProgressView().controlSize(.small)
@@ -48,6 +56,13 @@ private struct NativeTurnTimeline: View, Equatable {
                 .glassEffect(.regular.tint(NativeTheme.accent.opacity(0.08)), in: Capsule())
             } else {
                 settledProcess
+                if !executionExpanded && !guidanceMessages.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(guidanceMessages) { message in
+                            NativeMessageRow(message: message).equatable().id(message.id + "-surfaced")
+                        }
+                    }
+                }
                 if !executionExpanded && !surfacedToolSVGs.isEmpty {
                     ForEach(surfacedToolSVGs, id: \.self) { svg in
                         NativeMediaPreview(svgMarkup: svg)
@@ -109,7 +124,7 @@ private struct NativeTurnTimeline: View, Equatable {
     }
 
     @ViewBuilder private var settledProcess: some View {
-        if !thinkingMessages.isEmpty || !executionSections.isEmpty {
+        if !thinkingMessages.isEmpty || !nonGuidanceExecutionSections.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 if !thinkingMessages.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -170,7 +185,7 @@ private struct NativeTurnTimeline: View, Equatable {
                     }
                 }
 
-                if !executionSections.isEmpty {
+                if !nonGuidanceExecutionSections.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
                             withAnimation(NativeTheme.cardSpring) {

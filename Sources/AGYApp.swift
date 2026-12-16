@@ -34,8 +34,17 @@ private enum AGYRelativeTime {
                 defer { self?.downloading = false }
                 do {
                     let target: URL
-                    if let path { target = try await api.download(path, sessionID: sid) }
-                    else { target = try await api.downloadExternal(url) }
+                    if let path {
+                        let resolvedSessionID: String
+                        if !sid.isEmpty {
+                            resolvedSessionID = sid
+                        } else {
+                            resolvedSessionID = try await store.prepareFileSession()
+                        }
+                        target = try await api.download(path, sessionID: resolvedSessionID)
+                    } else {
+                        target = try await api.downloadExternal(url)
+                    }
                     self?.file = PreviewDocument(url: target)
                 } catch {
                     self?.store?.error = error.localizedDescription
@@ -159,10 +168,9 @@ struct AGYConnection: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 14) {
-                        NativeAGYLogo(size: 46)
-                            .frame(width: 74, height: 74)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .padding(.top, 22)
+                        NativeAGYLogo(size: 52)
+                            .shadow(color: NativeTheme.accent.opacity(0.22), radius: 14, y: 4)
+                            .padding(.top, 24)
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text("AGY，随身同行。")
@@ -525,7 +533,7 @@ struct AGYConversationScreen: View {
     }
 
     private var scrollTrigger: String {
-        "\(sessionID)-\(displayedSession?.revision ?? 0)-\(displayedSession?.messages?.count ?? 0)-\(displayedSession?.approvals?.count ?? 0)-\(outputMode)"
+        "\(sessionID)-\(displayedSession?.revision ?? 0)-\(displayedSession?.messages?.count ?? 0)-\(displayedSession?.approvals?.count ?? 0)-\(displayedSession?.inbox?.count ?? 0)-\(outputMode)"
     }
 
     private func anchorToBottom(_ proxy: ScrollViewProxy) {
@@ -740,72 +748,108 @@ private struct AGYComposerDock: View {
     let onPickDocuments: () -> Void
     let onJumpToLatest: (() -> Void)?
 
+    private var effectiveApprovalMode: String {
+        store.selected?.approvalMode ?? store.approvalMode
+    }
+
+    private var canSteerNow: Bool {
+        store.steeringReady && effectiveApprovalMode != "legacy"
+    }
+
+    private func inboxTint(for item: AGYInboxItem) -> Color {
+        if item.status == "held" || item.status == "unknown" { return NativeTheme.warning }
+        return item.delivery == "steer" ? NativeTheme.thinking : NativeTheme.accent
+    }
+
+    @ViewBuilder
+    private var activeInboxRows: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(activeInbox) { item in
+                let tint = inboxTint(for: item)
+                let isSteer = item.delivery == "steer"
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: isSteer ? "arrow.turn.up.right" : "clock.arrow.circlepath")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                        .frame(width: 26, height: 26)
+                        .background(tint.opacity(0.14), in: Circle())
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(spacing: 6) {
+                            Text(isSteer ? "引导" : "排队")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(tint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(tint.opacity(0.14), in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(item.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(item.status == "held" || item.status == "unknown" ? NativeTheme.warning : .secondary)
+                                .lineLimit(1)
+                        }
+                        Text(item.text.isEmpty ? "文件与工作区引用" : item.text)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        if !item.error.isEmpty {
+                            Text(item.error)
+                                .font(.caption2)
+                                .foregroundStyle(NativeTheme.warning)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if item.status == "held" {
+                        Button("继续") { Task { await store.changeInbox(item, resume: true) } }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                    }
+                    if ["pending", "held"].contains(item.status) {
+                        Button {
+                            Task {
+                                await store.recallInbox(item)
+                                focused = true
+                            }
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(tint)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("撤回并放回输入框编辑")
+
+                        Button { Task { await store.changeInbox(item, resume: false) } } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("取消这条消息")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !activeInbox.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(activeInbox) { item in
-                            HStack(alignment: .center, spacing: 10) {
-                                Image(systemName: item.delivery == "steer" ? "arrow.turn.up.right" : "clock.arrow.circlepath")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(item.status == "held" ? NativeTheme.warning : NativeTheme.accent)
-                                    .frame(width: 26, height: 26)
-                                    .background((item.status == "held" ? NativeTheme.warning : NativeTheme.accent).opacity(0.13), in: Circle())
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.label)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(item.status == "held" ? NativeTheme.warning : .secondary)
-                                    Text(item.text.isEmpty ? "文件与工作区引用" : item.text)
-                                        .font(.caption)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                    if !item.error.isEmpty {
-                                        Text(item.error)
-                                            .font(.caption2)
-                                            .foregroundStyle(NativeTheme.warning)
-                                    }
-                                }
-
-                                Spacer(minLength: 4)
-
-                                if item.status == "held" {
-                                    Button("继续") { Task { await store.changeInbox(item, resume: true) } }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.glass)
-                                        .controlSize(.mini)
-                                }
-                                if ["pending", "held"].contains(item.status) {
-                                    Button {
-                                        Task {
-                                            await store.recallInbox(item)
-                                            focused = true
-                                        }
-                                    } label: {
-                                        Image(systemName: "arrow.uturn.backward.circle.fill")
-                                            .font(.body)
-                                            .foregroundStyle(NativeTheme.accent)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("撤回并放回输入框编辑")
-
-                                    Button { Task { await store.changeInbox(item, resume: false) } } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.body)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("取消这条消息")
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                Group {
+                    if activeInbox.count <= 2 {
+                        activeInboxRows
+                    } else {
+                        ScrollView {
+                            activeInboxRows
                         }
+                        .frame(maxHeight: 140)
                     }
                 }
-                .frame(maxHeight: 132)
                 .disabled(store.busy)
             }
 
@@ -914,10 +958,10 @@ private struct AGYComposerDock: View {
 
                             Button(action: onOpenConfiguration) {
                                 HStack(spacing: 4) {
-                                    Image(systemName: store.approvalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
+                                    Image(systemName: effectiveApprovalMode == "turbo" ? "bolt.fill" : "checkmark.shield.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(store.approvalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
-                                    Text(store.approvalMode == "turbo" ? "Turbo" : store.approvalMode == "review" ? "逐项审批" : "旧版策略")
+                                        .foregroundStyle(effectiveApprovalMode == "turbo" ? NativeTheme.warning : NativeTheme.success)
+                                    Text(effectiveApprovalMode == "turbo" ? "Turbo" : effectiveApprovalMode == "review" ? "逐项审批" : "旧版策略")
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                 }
@@ -929,7 +973,7 @@ private struct AGYComposerDock: View {
                             .buttonStyle(.plain)
                             .glassEffect(.regular.interactive(), in: Capsule())
 
-                            if running && store.steeringReady && store.approvalMode != "legacy" {
+                            if running && canSteerNow {
                                 AGYBtwPillButton(
                                     composer: store.composer,
                                     disabled: store.busy || store.pending != nil
@@ -972,7 +1016,7 @@ private struct AGYComposerDock: View {
                 attachmentDisabled: store.busy || store.importing || store.pending != nil || store.attachments.count >= 8,
                 busy: store.busy,
                 running: running,
-                canSteer: store.steeringReady && store.approvalMode != "legacy",
+                canSteer: canSteerNow,
                 onOpenFiles: onOpenFiles,
                 onPickPhotos: onPickPhotos,
                 onPickDocuments: onPickDocuments,
@@ -1074,6 +1118,7 @@ private struct AGYComposerInputRow: View {
                     .frame(width: 36, height: 36)
                     .background(NativeTheme.accent.opacity(0.12), in: Circle())
             }
+            .buttonStyle(.plain)
             .disabled(attachmentDisabled)
             .accessibilityLabel("添加照片、文件或引用")
 
@@ -1094,23 +1139,32 @@ private struct AGYComposerInputRow: View {
                         .frame(width: 36, height: 36)
                         .background(NativeTheme.danger.opacity(0.14), in: Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("停止任务并暂停排队消息")
 
                 Menu {
-                    Button("立即引导 · 下一次思考生效", systemImage: "arrow.turn.up.right") {
+                    Button {
                         sendTrigger += 1
                         onDeliver("steer")
+                    } label: {
+                        Label("立即引导", systemImage: "arrow.turn.up.right")
+                        Text(canSteer ? "下一次思考生效，不中断当前任务" : "当前策略或网关暂不支持引导")
                     }
                     .disabled(!canSteer)
-                    Button("排队跟进 · 本轮结束后发送", systemImage: "text.badge.plus") {
+
+                    Button {
                         sendTrigger += 1
                         onDeliver("queue")
+                    } label: {
+                        Label("排队跟进", systemImage: "text.badge.plus")
+                        Text("本轮执行结束后自动发送")
                     }
                 } label: {
-                    sendButtonIcon
+                    runningSendButtonIcon
                 }
+                .buttonStyle(.plain)
                 .disabled(!canSend)
-                .accessibilityLabel("引导或排队发送")
+                .accessibilityLabel("选择立即引导或排队发送")
             } else {
                 Button {
                     sendTrigger += 1
@@ -1118,6 +1172,7 @@ private struct AGYComposerInputRow: View {
                 } label: {
                     sendButtonIcon
                 }
+                .buttonStyle(.plain)
                 .disabled(!canSend)
                 .accessibilityLabel("发送消息")
             }
@@ -1126,6 +1181,22 @@ private struct AGYComposerInputRow: View {
         .padding(.vertical, 6)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .sensoryFeedback(.impact(weight: .light), trigger: sendTrigger)
+    }
+
+    private var runningSendButtonIcon: some View {
+        let activeTint = canSteer ? NativeTheme.thinking : NativeTheme.accent
+        return Group {
+            if busy {
+                ProgressView().controlSize(.small).tint(NativeTheme.onAccent)
+            } else {
+                Image(systemName: canSteer ? "arrow.turn.up.right" : "text.badge.plus")
+                    .font(.system(size: 15, weight: .bold))
+            }
+        }
+        .frame(width: 36, height: 36)
+        .background(canSend ? activeTint : NativeTheme.inactiveControl, in: Circle())
+        .foregroundStyle(canSend ? NativeTheme.onAccent : NativeTheme.inactiveSymbol)
+        .animation(NativeTheme.quickSpring, value: canSend)
     }
 
     private var sendButtonIcon: some View {
@@ -1180,11 +1251,10 @@ private struct AGYHomeHeroEmblem: View {
                 .frame(width: 112, height: 112)
                 .allowsHitTesting(false)
 
-            NativeAGYLogo(size: 32)
-                .frame(width: 58, height: 58)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+            NativeAGYLogo(size: 46)
+                .shadow(color: NativeTheme.accent.opacity(colorScheme == .dark ? 0.32 : 0.16), radius: 14, y: 4)
         }
-        .frame(height: 68)
+        .frame(height: 62)
     }
 }
 
@@ -2298,9 +2368,7 @@ struct AGYSettings: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        NativeAGYLogo(size: 32)
-                            .frame(width: 48, height: 48)
-                            .background(NativeTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        NativeAGYLogo(size: 36)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text("AGY 服务器")

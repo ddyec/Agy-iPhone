@@ -4,41 +4,48 @@ import UniformTypeIdentifiers
 
 struct PreviewDocument: Identifiable { let id = UUID(); let url: URL }
 
+private struct InlineTextPreview: Equatable, Sendable {
+    let content: String
+    let isMarkdown: Bool
+    let isMonospaced: Bool
+}
+
 struct NativeDownloadedFile: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
     @State private var exporting = false
-    @State private var saving = false
     @State private var saved: String?
     @State private var issue: String?
     @State private var exportSuccessCount = 0
+    @State private var textPreview: InlineTextPreview?
+    @State private var previewChecked = false
 
     private var fileSizeText: String {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
-    private static let textPreviewExtensions: Set<String> = [
+    nonisolated private static let textPreviewExtensions: Set<String> = [
         "txt", "md", "markdown", "json", "swift", "py", "js", "ts", "tsx", "jsx",
         "yaml", "yml", "toml", "xml", "css", "sh", "bash", "zsh", "log", "csv", "plist", "ini", "conf"
     ]
 
-    private var inlineTextPreview: (content: String, isMarkdown: Bool, isMonospaced: Bool)? {
+    nonisolated private static func loadTextPreview(for url: URL) -> InlineTextPreview? {
         let ext = url.pathExtension.lowercased()
-        guard Self.textPreviewExtensions.contains(ext) else { return nil }
+        guard textPreviewExtensions.contains(ext) else { return nil }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size > 0, size <= 512 * 1024,
               let data = try? Data(contentsOf: url),
               let content = String(data: data, encoding: .utf8) else { return nil }
         let isMarkdown = ext == "md" || ext == "markdown"
         let isCode = !isMarkdown && ext != "txt"
-        return (content, isMarkdown, isCode)
+        return InlineTextPreview(content: content, isMarkdown: isMarkdown, isMonospaced: isCode)
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if let preview = inlineTextPreview {
+                if let preview = textPreview {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 10) {
@@ -71,6 +78,10 @@ struct NativeDownloadedFile: View {
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .scrollEdgeEffectStyle(.soft, for: .bottom)
                     .background(NativeTheme.canvas.ignoresSafeArea())
+                } else if !previewChecked && Self.textPreviewExtensions.contains(url.pathExtension.lowercased()) {
+                    ProgressView("正在载入预览…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(NativeTheme.canvas.ignoresSafeArea())
                 } else if QLPreviewController.canPreview(url as NSURL) {
                     NativeQuickLook(url: url)
                 } else {
@@ -107,16 +118,17 @@ struct NativeDownloadedFile: View {
                     .accessibilityLabel("分享文件")
                 }
             }
+            .task(id: url) {
+                previewChecked = false
+                let target = url
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    NativeDownloadedFile.loadTextPreview(for: target)
+                }.value
+                textPreview = loaded
+                previewChecked = true
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 10) {
-                    if saving {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("正在写入所选文件夹…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
                     if let saved {
                         Label(saved, systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.medium))
@@ -133,6 +145,12 @@ struct NativeDownloadedFile: View {
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
                             Button {
+                                saved = nil
+                                issue = nil
+                                guard FileManager.default.fileExists(atPath: url.path) else {
+                                    issue = NativeLocalFileError.missingSource.localizedDescription
+                                    return
+                                }
                                 exporting = true
                             } label: {
                                 Label("存储到文件", systemImage: "folder.badge.plus")
@@ -152,7 +170,6 @@ struct NativeDownloadedFile: View {
                             .buttonStyle(.glass)
                             .controlSize(.large)
                         }
-                        .disabled(saving)
                     }
 
                     Text("本机备份：文件 App → 我的 iPhone → AGY → 下载")
@@ -167,21 +184,12 @@ struct NativeDownloadedFile: View {
             }
             .sensoryFeedback(.success, trigger: exportSuccessCount)
             .sheet(isPresented: $exporting) {
-                NativeExportPicker { folder in
+                NativeExportPicker(sourceURL: url) { exportedURL in
                     exporting = false
-                    guard let folder else { return }
-                    saving = true; saved = nil; issue = nil
-                    Task {
-                        defer { saving = false }
-                        do {
-                            let source = url
-                            let destination = try await Task.detached { try NativeLocalFileStore.export(source, to: folder) }.value
-                            saved = "已写入：" + destination.lastPathComponent
-                            exportSuccessCount += 1
-                        } catch {
-                            issue = "保存失败：" + error.localizedDescription
-                        }
-                    }
+                    guard let exportedURL else { return }
+                    saved = "已保存到文件：" + exportedURL.lastPathComponent
+                    issue = nil
+                    exportSuccessCount += 1
                 }
             }
         }
@@ -189,11 +197,14 @@ struct NativeDownloadedFile: View {
 }
 
 private struct NativeExportPicker: UIViewControllerRepresentable {
+    let sourceURL: URL
     let onComplete: (URL?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onComplete: onComplete) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
+        // Use native export-as-copy so users can save directly into any Files location
+        // (including top-level On My iPhone, iCloud Drive, USB, SMB, and third-party providers)
+        // with optional renaming while preserving the local backup in AGY/下载.
+        let picker = UIDocumentPickerViewController(forExporting: [sourceURL], asCopy: true)
         picker.delegate = context.coordinator
         return picker
     }
@@ -291,6 +302,7 @@ struct AGYLocalDownloads: View {
         }
         .navigationTitle("本机已下载")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { load() }
         .task { load() }
         .refreshable { load() }
         .sheet(item: $preview) { NativeDownloadedFile(url: $0.url) }

@@ -145,6 +145,13 @@ struct AGYDraftAttachment: Identifiable {
             h.combine(lastStep.thinking?.utf8.count ?? -1)
         }
         h.combine(m.guidance?.count ?? 0)
+        if let guidance = m.guidance {
+            for g in guidance {
+                h.combine(g.id)
+                h.combine(g.index)
+                h.combine(g.text.utf8.count)
+            }
+        }
         h.combine(m.attachments?.count ?? 0)
         return h.finalize()
     }
@@ -408,13 +415,14 @@ struct AGYDraftAttachment: Identifiable {
     func send(delivery: String? = nil) async {
         composer.flushActiveInput()
         guard canSend, let api else { return }
-        if selected?.running == true && steeringReady && approvalMode != "legacy",
+        let effectiveApproval = selected?.approvalMode ?? approvalMode
+        if selected?.running == true && steeringReady && effectiveApproval != "legacy",
            draft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/btw") {
             await btw()
             return
         }
         let selectedDelivery = delivery ?? (selected?.running == true ? "queue" : "normal")
-        guard selectedDelivery != "steer" || (steeringReady && approvalMode != "legacy") else { error = "请先更新支持引导的网关"; return }
+        guard selectedDelivery != "steer" || (steeringReady && effectiveApproval != "legacy") else { error = "请先更新支持引导的网关"; return }
         guard selectedDelivery == "normal" || queueReady else { error = "请先更新支持排队的网关"; return }
         let textToSend = draft
         let sentReferences = references

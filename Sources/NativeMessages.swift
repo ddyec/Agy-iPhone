@@ -18,6 +18,7 @@ struct NativeMessageRow: View, Equatable {
 
     private var isUser: Bool { message.role == "user" }
     private var isGuidance: Bool { message.value["presentationKind"].string == "guidance" }
+    private var isBTWGuidance: Bool { isGuidance && message.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[BTW ·") }
     private var isTool: Bool { message.role == "toolResult" }
 
     var body: some View {
@@ -39,15 +40,15 @@ struct NativeMessageRow: View, Equatable {
             VStack(alignment: .leading, spacing: 8) {
                 if isGuidance {
                     HStack(spacing: 5) {
-                        Image(systemName: "arrow.turn.up.right")
+                        Image(systemName: isBTWGuidance ? "bubble.left.and.exclamationmark.bubble.right.fill" : "arrow.turn.up.right")
                             .font(.caption2.weight(.bold))
-                        Text("运行中补充引导")
+                        Text(isBTWGuidance ? "BTW 顺便询问" : "运行中补充引导")
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(NativeTheme.thinking)
+                    .foregroundStyle(isBTWGuidance ? NativeTheme.accent : NativeTheme.thinking)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(NativeTheme.thinking.opacity(0.14), in: Capsule())
+                    .background((isBTWGuidance ? NativeTheme.accent : NativeTheme.thinking).opacity(0.14), in: Capsule())
                 }
                 NativeMessageMedia(message: message)
                 ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in content(block) }
@@ -131,9 +132,7 @@ struct NativeMessageRow: View, Equatable {
     private var assistantCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                NativeAGYLogo(size: 18)
-                    .frame(width: 26, height: 26)
-                    .background(NativeTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                NativeAGYLogo(size: 20)
                 Text("AGY")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)

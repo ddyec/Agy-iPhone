@@ -94,9 +94,7 @@ private struct AGYActivityCard: View {
             Image("AntigravityMark")
                 .resizable()
                 .scaledToFit()
-                .frame(width: 24, height: 24)
-                .frame(width: 34, height: 34)
-                .background(phaseColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: 26, height: 26)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
