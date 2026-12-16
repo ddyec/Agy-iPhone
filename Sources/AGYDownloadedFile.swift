@@ -10,6 +10,29 @@ private struct InlineTextPreview: Equatable, Sendable {
     let isMonospaced: Bool
 }
 
+private enum NativeDownloadedTextLoader {
+    static let extensions: Set<String> = [
+        "txt", "md", "markdown", "json", "swift", "py", "js", "ts", "tsx", "jsx",
+        "yaml", "yml", "toml", "xml", "css", "sh", "bash", "zsh", "log", "csv", "plist", "ini", "conf"
+    ]
+
+    static func supports(_ url: URL) -> Bool {
+        extensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func load(for url: URL) -> InlineTextPreview? {
+        let ext = url.pathExtension.lowercased()
+        guard extensions.contains(ext) else { return nil }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0, size <= 512 * 1024,
+              let data = try? Data(contentsOf: url),
+              let content = String(data: data, encoding: .utf8) else { return nil }
+        let isMarkdown = ext == "md" || ext == "markdown"
+        let isCode = !isMarkdown && ext != "txt"
+        return InlineTextPreview(content: content, isMarkdown: isMarkdown, isMonospaced: isCode)
+    }
+}
+
 struct NativeDownloadedFile: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
@@ -23,23 +46,6 @@ struct NativeDownloadedFile: View {
     private var fileSizeText: String {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
-    }
-
-    nonisolated private static let textPreviewExtensions: Set<String> = [
-        "txt", "md", "markdown", "json", "swift", "py", "js", "ts", "tsx", "jsx",
-        "yaml", "yml", "toml", "xml", "css", "sh", "bash", "zsh", "log", "csv", "plist", "ini", "conf"
-    ]
-
-    nonisolated private static func loadTextPreview(for url: URL) -> InlineTextPreview? {
-        let ext = url.pathExtension.lowercased()
-        guard textPreviewExtensions.contains(ext) else { return nil }
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size > 0, size <= 512 * 1024,
-              let data = try? Data(contentsOf: url),
-              let content = String(data: data, encoding: .utf8) else { return nil }
-        let isMarkdown = ext == "md" || ext == "markdown"
-        let isCode = !isMarkdown && ext != "txt"
-        return InlineTextPreview(content: content, isMarkdown: isMarkdown, isMonospaced: isCode)
     }
 
     var body: some View {
@@ -78,7 +84,7 @@ struct NativeDownloadedFile: View {
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .scrollEdgeEffectStyle(.soft, for: .bottom)
                     .background(NativeTheme.canvas.ignoresSafeArea())
-                } else if !previewChecked && Self.textPreviewExtensions.contains(url.pathExtension.lowercased()) {
+                } else if !previewChecked && NativeDownloadedTextLoader.supports(url) {
                     ProgressView("正在载入预览…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(NativeTheme.canvas.ignoresSafeArea())
@@ -122,7 +128,7 @@ struct NativeDownloadedFile: View {
                 previewChecked = false
                 let target = url
                 let loaded = await Task.detached(priority: .userInitiated) {
-                    NativeDownloadedFile.loadTextPreview(for: target)
+                    NativeDownloadedTextLoader.load(for: target)
                 }.value
                 textPreview = loaded
                 previewChecked = true

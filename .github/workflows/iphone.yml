@@ -11,12 +11,20 @@ concurrency:
 jobs:
   package:
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
       - name: Generate Xcode project
         run: python3 scripts/generate-project.py
+      - name: Resolve Swift packages
+        timeout-minutes: 6
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project AGY.xcodeproj \
+            -scheme AGY \
+            -derivedDataPath build/DerivedData
       - name: Archive and package iPhone IPA
+        timeout-minutes: 22
         run: bash scripts/package.sh
       - name: Upload IPA
         uses: actions/upload-artifact@v6
@@ -33,3 +41,4 @@ jobs:
         with:
           name: AGY-build-log
           path: dist/build.log
+          if-no-files-found: warn

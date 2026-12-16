@@ -735,6 +735,85 @@ struct AGYConversationScreen: View {
     }
 }
 
+private struct AGYActiveInboxRow: View {
+    let item: AGYInboxItem
+    let onResume: () -> Void
+    let onRecall: () -> Void
+    let onCancel: () -> Void
+
+    private var isSteer: Bool { item.delivery == "steer" }
+    private var isAttention: Bool { item.status == "held" || item.status == "unknown" }
+
+    private var tint: Color {
+        if isAttention { return NativeTheme.warning }
+        return isSteer ? NativeTheme.thinking : NativeTheme.accent
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: isSteer ? "arrow.turn.up.right" : "clock.arrow.circlepath")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.14), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(isSteer ? "引导" : "排队")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(tint.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text(item.label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isAttention ? NativeTheme.warning : Color.secondary)
+                        .lineLimit(1)
+                }
+                Text(item.text.isEmpty ? "文件与工作区引用" : item.text)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                if !item.error.isEmpty {
+                    Text(item.error)
+                        .font(.caption2)
+                        .foregroundStyle(NativeTheme.warning)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if item.status == "held" {
+                Button("继续", action: onResume)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+            }
+            if ["pending", "held"].contains(item.status) {
+                Button(action: onRecall) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(tint)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("撤回并放回输入框编辑")
+
+                Button(action: onCancel) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消这条消息")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
 private struct AGYComposerDock: View {
     @EnvironmentObject private var store: AGYStore
     @Binding var focused: Bool
@@ -756,83 +835,20 @@ private struct AGYComposerDock: View {
         store.steeringReady && effectiveApprovalMode != "legacy"
     }
 
-    private func inboxTint(for item: AGYInboxItem) -> Color {
-        if item.status == "held" || item.status == "unknown" { return NativeTheme.warning }
-        return item.delivery == "steer" ? NativeTheme.thinking : NativeTheme.accent
-    }
-
-    @ViewBuilder
     private var activeInboxRows: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(activeInbox) { item in
-                let tint = inboxTint(for: item)
-                let isSteer = item.delivery == "steer"
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: isSteer ? "arrow.turn.up.right" : "clock.arrow.circlepath")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tint)
-                        .frame(width: 26, height: 26)
-                        .background(tint.opacity(0.14), in: Circle())
-
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        HStack(spacing: 6) {
-                            Text(isSteer ? "引导" : "排队")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(tint)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(tint.opacity(0.14), in: Capsule())
-                                .fixedSize(horizontal: true, vertical: false)
-                            Text(item.label)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(item.status == "held" || item.status == "unknown" ? NativeTheme.warning : .secondary)
-                                .lineLimit(1)
+                AGYActiveInboxRow(
+                    item: item,
+                    onResume: { Task { await store.changeInbox(item, resume: true) } },
+                    onRecall: {
+                        Task {
+                            await store.recallInbox(item)
+                            focused = true
                         }
-                        Text(item.text.isEmpty ? "文件与工作区引用" : item.text)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        if !item.error.isEmpty {
-                            Text(item.error)
-                                .font(.caption2)
-                                .foregroundStyle(NativeTheme.warning)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if item.status == "held" {
-                        Button("继续") { Task { await store.changeInbox(item, resume: true) } }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.glass)
-                            .controlSize(.mini)
-                    }
-                    if ["pending", "held"].contains(item.status) {
-                        Button {
-                            Task {
-                                await store.recallInbox(item)
-                                focused = true
-                            }
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward.circle.fill")
-                                .font(.body)
-                                .foregroundStyle(tint)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("撤回并放回输入框编辑")
-
-                        Button { Task { await store.changeInbox(item, resume: false) } } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.body)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("取消这条消息")
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    },
+                    onCancel: { Task { await store.changeInbox(item, resume: false) } }
+                )
             }
         }
     }
