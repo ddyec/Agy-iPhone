@@ -671,6 +671,7 @@ struct AGYConversationScreen: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
                         .frame(width: 42, height: 42)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: Circle())
@@ -967,6 +968,7 @@ private struct AGYComposerDock: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .fixedSize(horizontal: true, vertical: false)
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .glassEffect(.regular.interactive(), in: Capsule())
@@ -985,6 +987,7 @@ private struct AGYComposerDock: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .fixedSize(horizontal: true, vertical: false)
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .glassEffect(.regular.interactive(), in: Capsule())
@@ -1089,6 +1092,7 @@ private struct AGYBtwPillButton: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(NativeTheme.accent.opacity(0.14)).interactive(), in: Capsule())
@@ -1421,6 +1425,7 @@ private struct AGYHomeContent: View, Equatable {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: Capsule())

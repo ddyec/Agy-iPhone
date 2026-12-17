@@ -239,69 +239,98 @@ private final class NativeMediaImageCache {
     }
 }
 
-/// Native iOS 26 full-screen photo viewer with Liquid Glass floating controls,
+private struct NativeImageShareItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+private struct NativeImageShareSheet: UIViewControllerRepresentable {
+    let image: UIImage
+    let onDismiss: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async {
+                onDismiss()
+            }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Native iOS 26 full-screen photo viewer using NavigationStack Liquid Glass toolbar
+/// controls (so UIKit UIScrollView gestures can never intercept Close or Share taps),
 /// fit-to-screen initial layout, pinch-to-zoom (1x–5x), and double-tap zoom.
 struct NativeFullScreenImageViewer: View {
     let image: UIImage
     let onClose: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var showChrome = true
+    @State private var shareItem: NativeImageShareItem?
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            NativeZoomableImageView(image: image, onSingleTap: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showChrome.toggle()
-                }
-            })
-            .ignoresSafeArea()
-
-            if showChrome {
-                VStack {
-                    GlassEffectContainer(spacing: 12) {
-                        HStack {
-                            Button(action: onClose) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: Circle())
-                            .accessibilityLabel("关闭图片预览")
-
-                            Spacer()
-
-                            ShareLink(item: Image(uiImage: image), preview: SharePreview("图片", image: Image(uiImage: image))) {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: Circle())
-                            .accessibilityLabel("分享或保存图片")
-                        }
+                NativeZoomableImageView(image: image, onSingleTap: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showChrome.toggle()
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 10)
-
-                    Spacer()
-
+                })
+                .ignoresSafeArea()
+            }
+            .safeAreaInset(edge: .bottom) {
+                if showChrome {
                     Text("双指缩放 · 双击放大")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.88))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .glassEffect(.regular, in: Capsule())
-                        .padding(.bottom, 22)
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                 }
-                .transition(.opacity)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar(showChrome ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        onClose()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .fontWeight(.semibold)
+                    }
+                    .accessibilityLabel("关闭图片预览")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        shareItem = NativeImageShareItem(image: image)
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .fontWeight(.semibold)
+                    }
+                    .accessibilityLabel("分享或保存图片")
+                }
             }
         }
         .statusBarHidden(!showChrome)
         .preferredColorScheme(.dark)
+        .sheet(item: $shareItem) { item in
+            NativeImageShareSheet(image: item.image) {
+                shareItem = nil
+            }
+            .ignoresSafeArea()
+        }
     }
 }
 
@@ -511,6 +540,7 @@ struct NativeFullScreenWebViewer: View {
     let markup: String
     var isSVG: Bool = false
     let onClose: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var darkCanvas = false
 
     var body: some View {
@@ -531,7 +561,10 @@ struct NativeFullScreenWebViewer: View {
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("完成", action: onClose)
+                        Button("完成") {
+                            onClose()
+                            dismiss()
+                        }
                     }
                 }
         }
