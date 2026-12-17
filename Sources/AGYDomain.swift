@@ -208,6 +208,18 @@ enum AGYError: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
+extension Error {
+    /// True when an async request or Swift Task was intentionally cancelled
+    /// (e.g. pull-to-refresh restart, tab/view switch, or backgrounding) and
+    /// should not surface a scary "已取消" error banner to the user.
+    var isBenignCancellation: Bool {
+        if self is CancellationError { return true }
+        if let urlError = self as? URLError, urlError.code == .cancelled { return true }
+        let nsError = self as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+}
+
 struct AGYFileEntry: Codable, Identifiable, Equatable {
     let name: String
     let path: String

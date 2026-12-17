@@ -32,6 +32,17 @@ private final class NativeMediaImageCache {
     }
 }
 
+private enum NativeFullScreenMedia: Identifiable {
+    case image(UUID, UIImage)
+    case svg(UUID, String)
+
+    var id: UUID {
+        switch self {
+        case .image(let id, _), .svg(let id, _): return id
+        }
+    }
+}
+
 @MainActor struct NativeMediaPreview: View {
     var data: Data? = nil
     var base64Data: String? = nil
@@ -47,7 +58,7 @@ private final class NativeMediaImageCache {
     @State private var resolvedSVG: String?
     @State private var loading = false
     @State private var failed = false
-    @State private var fullScreen = false
+    @State private var presentedMedia: NativeFullScreenMedia?
 
     private var key: String {
         if let svgMarkup { return "svg:\(svgMarkup.utf8.count):\(svgMarkup.hashValue)" }
@@ -59,7 +70,7 @@ private final class NativeMediaImageCache {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let image {
-                Button { fullScreen = true } label: {
+                Button { presentedMedia = .image(UUID(), image) } label: {
                     ZStack(alignment: .bottomTrailing) {
                         Image(uiImage: image)
                             .resizable()
@@ -91,7 +102,7 @@ private final class NativeMediaImageCache {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button { fullScreen = true } label: {
+                        Button { presentedMedia = .svg(UUID(), resolvedSVG) } label: {
                             Label("全屏缩放", systemImage: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(NativeTheme.accent)
@@ -109,7 +120,7 @@ private final class NativeMediaImageCache {
                         .frame(height: 230)
                         .background(Color.white)
                         .contentShape(Rectangle())
-                        .onTapGesture { fullScreen = true }
+                        .onTapGesture { presentedMedia = .svg(UUID(), resolvedSVG) }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
@@ -147,11 +158,12 @@ private final class NativeMediaImageCache {
             }
         }
         .task(id: key) { await load() }
-        .fullScreenCover(isPresented: $fullScreen) {
-            if let image {
-                NativeFullScreenImageViewer(image: image) { fullScreen = false }
-            } else if let resolvedSVG {
-                NativeFullScreenWebViewer(title: "SVG 矢量预览", markup: resolvedSVG, isSVG: true) { fullScreen = false }
+        .fullScreenCover(item: $presentedMedia) { media in
+            switch media {
+            case .image(_, let img):
+                NativeFullScreenImageViewer(image: img) { presentedMedia = nil }
+            case .svg(_, let svg):
+                NativeFullScreenWebViewer(title: "SVG 矢量预览", markup: svg, isSVG: true) { presentedMedia = nil }
             }
         }
     }
@@ -309,6 +321,7 @@ struct NativeFullScreenImageViewer: View {
                         Image(systemName: "xmark")
                             .fontWeight(.semibold)
                     }
+                    .tint(.white)
                     .accessibilityLabel("关闭图片预览")
                 }
 
@@ -319,12 +332,14 @@ struct NativeFullScreenImageViewer: View {
                         Image(systemName: "square.and.arrow.up")
                             .fontWeight(.semibold)
                     }
+                    .tint(.white)
                     .accessibilityLabel("分享或保存图片")
                 }
             }
         }
+        .environment(\.colorScheme, .dark)
+        .tint(.white)
         .statusBarHidden(!showChrome)
-        .preferredColorScheme(.dark)
         .sheet(item: $shareItem) { item in
             NativeImageShareSheet(image: item.image) {
                 shareItem = nil

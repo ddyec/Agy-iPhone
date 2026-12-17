@@ -47,7 +47,9 @@ private enum AGYRelativeTime {
                     }
                     self?.file = PreviewDocument(url: target)
                 } catch {
-                    self?.store?.error = error.localizedDescription
+                    if !error.isBenignCancellation {
+                        self?.store?.error = error.localizedDescription
+                    }
                 }
             }
             return .handled
@@ -284,7 +286,9 @@ struct AGYConnection: View {
                     .agyCard(cornerRadius: 24)
 
                     if let error = store.error {
-                        AGYStatusBanner(text: error, icon: "exclamationmark.triangle.fill", tint: NativeTheme.danger, uiColor: .systemRed)
+                        AGYStatusBanner(text: error, icon: "exclamationmark.triangle.fill", tint: NativeTheme.danger, uiColor: .systemRed) {
+                            store.error = nil
+                        }
                     }
 
                     HStack(alignment: .top, spacing: 10) {
@@ -431,7 +435,8 @@ struct AGYChat: View {
                 },
                 onSelectSession: { id in Task { await store.select(id) } },
                 onOpenHistory: { store.tab = 1 },
-                onRetryPending: { Task { await store.retryPending() } }
+                onRetryPending: { Task { await store.retryPending() } },
+                onDismissError: { store.error = nil }
             )
             .equatable()
             .padding(.top, 10)
@@ -509,6 +514,13 @@ struct AGYChat: View {
     }
 }
 
+private struct AGYScrollMetrics: Equatable {
+    let contentHeight: Int
+    let containerHeight: Int
+    let isNearBottom: Bool
+    let isScrollable: Bool
+}
+
 struct AGYConversationScreen: View {
     @EnvironmentObject private var store: AGYStore
     let sessionID: String
@@ -538,10 +550,12 @@ struct AGYConversationScreen: View {
 
     private func anchorToBottom(_ proxy: ScrollViewProxy) {
         initialAnchoredSession = sessionID
+        following = true
+        nearBottom = true
         proxy.scrollTo("bottom", anchor: .bottom)
         anchorTask?.cancel()
         anchorTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(80))
+            try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, following, !userInteracting else { return }
             proxy.scrollTo("bottom", anchor: .bottom)
         }
@@ -592,13 +606,15 @@ struct AGYConversationScreen: View {
                         visibleLimit = 10_000
                     },
                     onSelectSession: { id in Task { await store.select(id) } },
-                    onRetryPending: { Task { await store.retryPending() } }
+                    onRetryPending: { Task { await store.retryPending() } },
+                    onDismissError: { store.error = nil }
                 )
                 .equatable()
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 26)
             }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
@@ -614,12 +630,30 @@ struct AGYConversationScreen: View {
                     break
                 }
             }
-            .onScrollGeometryChange(for: Bool.self) { geo in
+            .onScrollGeometryChange(for: AGYScrollMetrics.self) { geo in
+                let visibleHeight = max(0, geo.containerSize.height - geo.contentInsets.top - geo.contentInsets.bottom)
+                let contentHeight = Int(geo.contentSize.height.rounded())
+                let containerHeight = Int(visibleHeight.rounded())
+                let isScrollable = geo.contentSize.height > visibleHeight + 4
                 let maxOffset = max(-geo.contentInsets.top, geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
                 let distance = maxOffset - geo.contentOffset.y
-                return distance.isFinite && distance <= 48
-            } action: { _, isNearBottom in
-                nearBottom = isNearBottom
+                let isNearBottom = !isScrollable || (distance.isFinite && distance <= 48)
+                return AGYScrollMetrics(
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    isNearBottom: isNearBottom,
+                    isScrollable: isScrollable
+                )
+            } action: { oldMetrics, newMetrics in
+                nearBottom = newMetrics.isNearBottom
+                guard following, !userInteracting, displayedSession != nil, newMetrics.isScrollable else { return }
+                let sizeChanged = newMetrics.contentHeight != oldMetrics.contentHeight || newMetrics.containerHeight != oldMetrics.containerHeight
+                guard sizeChanged else { return }
+                let settled = displayedSession?.running != true
+                let elapsed = lastAutoScrollAt.map { $0.duration(to: .now) } ?? .seconds(1)
+                guard settled || newMetrics.contentHeight > oldMetrics.contentHeight || newMetrics.containerHeight < oldMetrics.containerHeight || elapsed >= .milliseconds(120) else { return }
+                lastAutoScrollAt = .now
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
             .onAppear {
                 if displayedSession != nil && initialAnchoredSession != sessionID {
@@ -1295,6 +1329,7 @@ private struct AGYHomeContent: View, Equatable {
     let onSelectSession: (String) -> Void
     let onOpenHistory: () -> Void
     let onRetryPending: () -> Void
+    let onDismissError: () -> Void
 
     static func == (lhs: AGYHomeContent, rhs: AGYHomeContent) -> Bool {
         lhs.recentSessions == rhs.recentSessions
@@ -1587,7 +1622,7 @@ private struct AGYHomeContent: View, Equatable {
             }
 
             if let issue = error {
-                AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: NativeTheme.danger, uiColor: .systemRed)
+                AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: NativeTheme.danger, uiColor: .systemRed, onDismiss: onDismissError)
                     .padding(.horizontal, 16)
             }
 
@@ -1623,6 +1658,7 @@ private struct AGYConversationTranscript: View, Equatable {
     let onShowAll: () -> Void
     let onSelectSession: (String) -> Void
     let onRetryPending: () -> Void
+    let onDismissError: () -> Void
 
     static func == (lhs: AGYConversationTranscript, rhs: AGYConversationTranscript) -> Bool {
         lhs.sessionID == rhs.sessionID
@@ -1720,7 +1756,7 @@ private struct AGYConversationTranscript: View, Equatable {
         }
 
         if let issue = error {
-            AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: NativeTheme.danger, uiColor: .systemRed)
+            AGYStatusBanner(text: issue, icon: "wifi.exclamationmark", tint: NativeTheme.danger, uiColor: .systemRed, onDismiss: onDismissError)
         }
         if !sessionError.isEmpty {
             AGYStatusBanner(text: sessionError, icon: "exclamationmark.circle.fill", tint: NativeTheme.warning, uiColor: .systemOrange)
@@ -1769,6 +1805,7 @@ private struct AGYStatusBanner: View {
     let icon: String
     let tint: Color
     let uiColor: UIColor
+    var onDismiss: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -1777,6 +1814,15 @@ private struct AGYStatusBanner: View {
                 .foregroundStyle(tint)
                 .padding(.top, 2)
             NativeSelectableText(text: text, style: .callout, markdown: false, textColor: uiColor)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(tint.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

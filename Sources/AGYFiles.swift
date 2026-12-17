@@ -443,7 +443,7 @@ struct AGYFiles: View {
             guard requestID == token, context == original, scope == source, path == folder else { return }
             listing = result
         } catch {
-            if requestID == token, context == original {
+            if requestID == token, context == original, !error.isBenignCancellation {
                 listing = nil
                 issue = error.localizedDescription
             }
@@ -461,7 +461,9 @@ struct AGYFiles: View {
             guard original == store.accountProfile, store.selected?.id == sid else { return }
             preview = PreviewDocument(url: result)
         } catch {
-            issue = error.localizedDescription
+            if !error.isBenignCancellation {
+                issue = error.localizedDescription
+            }
         }
     }
 
@@ -731,7 +733,7 @@ struct AGYWorkspacePicker: View {
             let result: AGYFileListing = try await api.json("workspace", query: ["cwd": root, "path": path])
             if token == current { listing = result }
         } catch {
-            if token == current { issue = error.localizedDescription }
+            if token == current && !error.isBenignCancellation { issue = error.localizedDescription }
         }
     }
 }
