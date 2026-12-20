@@ -67,6 +67,7 @@ class Gateway:
         self.print_timeout = (os.environ.get("AGY_PRINT_TIMEOUT") or "").strip() or "0"
         self.lock = threading.RLock()
         self.revision_cond = threading.Condition(self.lock)
+        self._transcript_lock = threading.Lock()
         self.processes = {}
         self.active = set()
         self.active_sessions = {}
@@ -115,7 +116,6 @@ class Gateway:
         self._meta_titles = {}
         self._summary_db_sig = None
         self._summary_db_titles = {}
-        self._resolved_titles = {}
         self.review = None
         self.review_directory = None
         self.hybrid = HybridBroker(self)
@@ -240,10 +240,10 @@ class Gateway:
     def get(self, sid):
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
+            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+            self._session_revisions[sid] = s.get("revision", 0)
             value = copy.deepcopy(s) if is_active else s
             value["inbox"] = self.followups.snapshot(sid)
-            self._session_meta[sid] = (value.get("conversationID") or "", bool(value.get("customName")))
-            self._session_revisions[sid] = value.get("revision", 0)
             return value
 
     def sessions(self):
@@ -730,7 +730,7 @@ class Gateway:
                     if prior != (sid, digest):
                         raise Failure(409, "请求编号已用于另一条消息")
                     return self.get(sid)
-                s = self.get(sid)
+                s, _ = self._get_live_session_locked(sid)
                 if s["running"] or sid in self.active or any(v["status"] == "dispatching" and v["id"] != rid for v in self.followups.items(sid)):
                     raise Failure(409, "任务仍在运行")
                 cwd = s["cwd"]
@@ -773,8 +773,9 @@ class Gateway:
                     s["name"] = self._derive_fallback_title(prompt, attached + referenced)
                 self._apply_conversation_title(s, title)
                 s["running"], s["error"], s["modified"] = True, "", time.time()
-                # One transaction admits both the user message and its deduplication key.
+                # One transaction admits the user message, its deduplication key, and any dispatching followup transition.
                 self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
+                self.followups.mark_running_locked(sid, rid)
                 self._save_locked(s)
                 live_s = {k: v for k, v in s.items() if k != "inbox"}
                 self.active_sessions[sid] = {"session": live_s, "dirty": False, "last_flush": time.monotonic()}
@@ -840,70 +841,28 @@ class Gateway:
             if c:
                 cursor["turn_tool_outputs"][obj.get("step_index", 0)] = c
 
-    def _transcript_stat(self, cid):
+    def _prepare_transcript_sync(self, sid, cid):
         if not self.profile_home or not cid:
-            return None, None
+            return None
         try:
             uuid.UUID(cid)
             transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
             if transcript.is_symlink() or not transcript.is_file():
-                return None, None
+                return None
             stat = transcript.stat()
-            if stat.st_size > 16 * 1024 * 1024:
-                return None, None
         except (ValueError, TypeError, AttributeError, OSError):
-            return None, None
-        return transcript, stat
+            return None
+        if stat.st_size > 16 * 1024 * 1024:
+            return None
 
-    def has_transcript_update(self, sid, cid):
-        transcript, stat = self._transcript_stat(cid)
-        if stat is None:
-            return False
-        with self.lock:
+        with self._transcript_lock:
             cursor = self.transcript_state.get(sid)
-            if (
+            needs_reset = (
                 cursor is None
                 or cursor["conversation_id"] != cid
                 or cursor["dev"] != stat.st_dev
                 or cursor["ino"] != stat.st_ino
                 or stat.st_size < cursor["offset"]
-                or stat.st_size != cursor["size"]
-                or stat.st_mtime_ns != cursor["mtime_ns"]
-            ):
-                return True
-            if not cursor["pending_truncated"]:
-                return False
-            full_dev = cursor["full_dev"]
-            full_ino = cursor["full_ino"]
-            full_offset = cursor["full_offset"]
-            full_size = cursor["full_size"]
-        full_path = transcript.with_name("transcript_full.jsonl")
-        try:
-            if not full_path.is_symlink() and full_path.is_file():
-                full_stat = full_path.stat()
-                if full_stat.st_size <= 64 * 1024 * 1024:
-                    return (
-                        full_dev != full_stat.st_dev
-                        or full_ino != full_stat.st_ino
-                        or full_stat.st_size < full_offset
-                        or full_stat.st_size != full_size
-                    )
-        except OSError:
-            pass
-        return False
-
-    def _prepare_transcript_sync(self, sid, cid):
-        transcript, stat = self._transcript_stat(cid)
-        if stat is None:
-            return None
-        with self.lock:
-            base_cursor = self.transcript_state.get(sid)
-            needs_reset = (
-                base_cursor is None
-                or base_cursor["conversation_id"] != cid
-                or base_cursor["dev"] != stat.st_dev
-                or base_cursor["ino"] != stat.st_ino
-                or stat.st_size < base_cursor["offset"]
             )
             if needs_reset:
                 cursor = {
@@ -924,120 +883,106 @@ class Gateway:
                     "pending_truncated": {},
                     "early_full": {},
                 }
+                self.transcript_state[sid] = cursor
                 transcript_changed = True
             else:
                 transcript_changed = (
-                    stat.st_size != base_cursor["size"]
-                    or stat.st_mtime_ns != base_cursor["mtime_ns"]
+                    stat.st_size != cursor["size"]
+                    or stat.st_mtime_ns != cursor["mtime_ns"]
                 )
-                if not transcript_changed and not base_cursor["pending_truncated"]:
-                    return None
-                cursor = {
-                    **base_cursor,
-                    "turn_steps": dict(base_cursor["turn_steps"]),
-                    "turn_tool_outputs": dict(base_cursor["turn_tool_outputs"]),
-                    "turn_tool_args": dict(base_cursor["turn_tool_args"]),
-                    "pending_truncated": dict(base_cursor["pending_truncated"]),
-                    "early_full": dict(base_cursor["early_full"]),
-                }
 
-        transcript_updated = False
-        if transcript_changed:
-            try:
-                objects, new_offset = self._read_jsonl_incremental(transcript, cursor["offset"], 16 * 1024 * 1024)
-            except OSError:
+            if not transcript_changed and not cursor["pending_truncated"]:
                 return None
-            cursor["offset"] = new_offset
-            cursor["size"] = stat.st_size
-            cursor["mtime_ns"] = stat.st_mtime_ns
-            for obj in objects:
-                t = obj.get("type")
-                if t == "USER_INPUT":
-                    if obj.get("source") in (None, "", "USER_EXPLICIT"):
-                        cursor["turn_start_step"] = obj.get("step_index", 0)
-                        cursor["turn_steps"].clear()
-                        cursor["turn_tool_outputs"].clear()
-                        cursor["turn_tool_args"].clear()
-                        cursor["pending_truncated"].clear()
-                        cursor["early_full"].clear()
-                elif t in ("PLANNER_RESPONSE", "GENERIC"):
-                    key = (obj.get("step_index"), t)
-                    if obj.get("truncated_fields"):
-                        early_obj = cursor["early_full"].pop(key, None)
-                        if early_obj is not None:
-                            obj = early_obj
+
+            transcript_updated = False
+            if transcript_changed:
+                try:
+                    objects, new_offset = self._read_jsonl_incremental(transcript, cursor["offset"], 16 * 1024 * 1024)
+                except OSError:
+                    return None
+                cursor["offset"] = new_offset
+                cursor["size"] = stat.st_size
+                cursor["mtime_ns"] = stat.st_mtime_ns
+                for obj in objects:
+                    t = obj.get("type")
+                    if t == "USER_INPUT":
+                        if obj.get("source") in (None, "", "USER_EXPLICIT"):
+                            cursor["turn_start_step"] = obj.get("step_index", 0)
+                            cursor["turn_steps"].clear()
+                            cursor["turn_tool_outputs"].clear()
+                            cursor["turn_tool_args"].clear()
+                            cursor["pending_truncated"].clear()
+                            cursor["early_full"].clear()
+                    elif t in ("PLANNER_RESPONSE", "GENERIC"):
+                        key = (obj.get("step_index"), t)
+                        if obj.get("truncated_fields"):
+                            early_obj = cursor["early_full"].pop(key, None)
+                            if early_obj is not None:
+                                obj = early_obj
+                            else:
+                                cursor["pending_truncated"][key] = True
                         else:
-                            cursor["pending_truncated"][key] = True
-                    else:
-                        cursor["pending_truncated"].pop(key, None)
-                    self._apply_transcript_record(cursor, obj)
-                    transcript_updated = True
+                            cursor["pending_truncated"].pop(key, None)
+                        self._apply_transcript_record(cursor, obj)
+                        transcript_updated = True
 
-        full_updated = False
-        if cursor["pending_truncated"]:
-            full_path = transcript.with_name("transcript_full.jsonl")
-            try:
-                if not full_path.is_symlink() and full_path.is_file():
-                    full_stat = full_path.stat()
-                    if full_stat.st_size <= 64 * 1024 * 1024:
-                        full_reset = (
-                            cursor["full_dev"] != full_stat.st_dev
-                            or cursor["full_ino"] != full_stat.st_ino
-                            or full_stat.st_size < cursor["full_offset"]
-                        )
-                        if full_reset:
-                            cursor["full_dev"] = full_stat.st_dev
-                            cursor["full_ino"] = full_stat.st_ino
-                            cursor["full_offset"] = 0
-                            cursor["full_size"] = 0
-                        if full_reset or full_stat.st_size != cursor["full_size"]:
-                            full_objects, new_full_offset = self._read_jsonl_incremental(
-                                full_path, cursor["full_offset"], 64 * 1024 * 1024
+            full_updated = False
+            if cursor["pending_truncated"]:
+                full_path = transcript.with_name("transcript_full.jsonl")
+                try:
+                    if not full_path.is_symlink() and full_path.is_file():
+                        full_stat = full_path.stat()
+                        if full_stat.st_size <= 64 * 1024 * 1024:
+                            full_reset = (
+                                cursor["full_dev"] != full_stat.st_dev
+                                or cursor["full_ino"] != full_stat.st_ino
+                                or full_stat.st_size < cursor["full_offset"]
                             )
-                            cursor["full_offset"] = new_full_offset
-                            cursor["full_size"] = full_stat.st_size
-                            turn_start = cursor["turn_start_step"]
-                            for full_obj in full_objects:
-                                key = (full_obj.get("step_index"), full_obj.get("type"))
-                                if key in cursor["pending_truncated"]:
-                                    cursor["pending_truncated"].pop(key, None)
-                                    self._apply_transcript_record(cursor, full_obj)
-                                    full_updated = True
-                                elif turn_start is None or (
-                                    isinstance(full_obj.get("step_index"), int)
-                                    and full_obj.get("step_index") >= turn_start
-                                ):
-                                    if full_obj.get("type") in ("PLANNER_RESPONSE", "GENERIC"):
-                                        cursor["early_full"][key] = full_obj
-            except OSError:
-                pass
+                            if full_reset:
+                                cursor["full_dev"] = full_stat.st_dev
+                                cursor["full_ino"] = full_stat.st_ino
+                                cursor["full_offset"] = 0
+                                cursor["full_size"] = 0
+                            if full_reset or full_stat.st_size != cursor["full_size"]:
+                                full_objects, new_full_offset = self._read_jsonl_incremental(
+                                    full_path, cursor["full_offset"], 64 * 1024 * 1024
+                                )
+                                cursor["full_offset"] = new_full_offset
+                                cursor["full_size"] = full_stat.st_size
+                                turn_start = cursor["turn_start_step"]
+                                for full_obj in full_objects:
+                                    key = (full_obj.get("step_index"), full_obj.get("type"))
+                                    if key in cursor["pending_truncated"]:
+                                        cursor["pending_truncated"].pop(key, None)
+                                        self._apply_transcript_record(cursor, full_obj)
+                                        full_updated = True
+                                    elif turn_start is None or (
+                                        isinstance(full_obj.get("step_index"), int)
+                                        and full_obj.get("step_index") >= turn_start
+                                    ):
+                                        if full_obj.get("type") in ("PLANNER_RESPONSE", "GENERIC"):
+                                            cursor["early_full"][key] = full_obj
+                except OSError:
+                    pass
 
-        return (base_cursor, cursor, needs_reset, transcript_updated or full_updated)
+            if not transcript_updated and not full_updated:
+                return None
 
-    def _apply_transcript_sync(self, s, prepared):
+            turn_steps = dict(cursor["turn_steps"])
+            turn_tool_outputs = dict(cursor["turn_tool_outputs"])
+            turn_tool_args = dict(cursor["turn_tool_args"])
+            if not turn_steps and not turn_tool_outputs and not turn_tool_args:
+                return None
+            return (turn_steps, turn_tool_outputs, turn_tool_args)
+
+    @staticmethod
+    def _apply_transcript_sync(s, prepared):
         if prepared is None or not s.get("messages"):
             return False
         m = s["messages"][-1]
         if m.get("role") != "assistant":
             return False
-        base_cursor, cursor, needs_reset, updated = prepared
-        sid = s["id"]
-        current = self.transcript_state.get(sid)
-        if current is not base_cursor and not needs_reset and current is not None:
-            if (
-                current["conversation_id"] == cursor["conversation_id"]
-                and current["dev"] == cursor["dev"]
-                and current["ino"] == cursor["ino"]
-                and current["offset"] >= cursor["offset"]
-                and current["full_offset"] >= cursor["full_offset"]
-            ):
-                return False
-        self.transcript_state[sid] = cursor
-        if not updated:
-            return False
-        turn_steps = cursor["turn_steps"]
-        turn_tool_outputs = cursor["turn_tool_outputs"]
-        turn_tool_args = cursor["turn_tool_args"]
+        turn_steps, turn_tool_outputs, turn_tool_args = prepared
         if not turn_steps and not turn_tool_outputs and not turn_tool_args:
             return False
         parts = m.setdefault("steps", [])
@@ -1107,8 +1052,7 @@ class Gateway:
         prepared = self._prepare_transcript_sync(s["id"], s["conversationID"])
         if prepared is None:
             return False
-        with self.lock:
-            return self._apply_transcript_sync(s, prepared)
+        return self._apply_transcript_sync(s, prepared)
 
     @staticmethod
     def _file_stat_sig(path):
@@ -1137,9 +1081,7 @@ class Gateway:
                     self._meta_cache_sig = None
                     self._meta_titles = {}
             elif cid in self._meta_titles and self._meta_titles[cid]:
-                title = self._meta_titles[cid]
-                self._resolved_titles[cid] = title
-                return title
+                return self._meta_titles[cid]
         if need_meta_parse:
             parsed_titles = {}
             try:
@@ -1155,15 +1097,9 @@ class Gateway:
                 if parsed_titles is not None:
                     self._meta_cache_sig = meta_sig
                     self._meta_titles = parsed_titles
-                    for conv_id, t in parsed_titles.items():
-                        self._resolved_titles[conv_id] = t
                 title = self._meta_titles.get(cid, "")
                 if title:
                     return title
-        with self._title_cache_lock:
-            cached = self._resolved_titles.get(cid, "")
-            if cached:
-                return cached
         db_path = self.profile_home / ".gemini/antigravity-cli/conversation_summaries.db"
         db_main_sig = self._file_stat_sig(db_path)
         db_wal_sig = self._file_stat_sig(db_path.with_name(db_path.name + "-wal")) if db_main_sig is not None else None
@@ -1191,8 +1127,6 @@ class Gateway:
                     self._summary_db_sig = db_sig
                     self._summary_db_titles = {}
                 self._summary_db_titles[cid] = title
-                if title:
-                    self._resolved_titles[cid] = title
         return title
 
     def _apply_conversation_title(self, s, title):
@@ -1219,6 +1153,8 @@ class Gateway:
     def refresh_live_transcript(self, sid):
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
+            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+            self._session_revisions[sid] = s.get("revision", 0)
             if not s.get("running"):
                 value = copy.deepcopy(s) if is_active else s
                 value["inbox"] = self.followups.snapshot(sid)
@@ -1230,11 +1166,9 @@ class Gateway:
         prepared = self._prepare_transcript_sync(sid, cid) if (cid and has_assistant) else None
         title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
         needs_fallback = (not custom_name and current_name in ("", "新会话"))
-        if prepared is None and not title and not needs_fallback:
-            return self.get(sid)
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
-            if s.get("running"):
+            if s.get("running") and (prepared is not None or title or needs_fallback):
                 t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
                 c_changed = self._apply_conversation_title(s, title)
                 if t_changed or c_changed:
@@ -1243,39 +1177,28 @@ class Gateway:
             value["inbox"] = self.followups.snapshot(sid)
             return value
 
-    def sse_state(self, sid, last_revision=-1, refresh=True):
+    def sse_state(self, sid, last_revision=-1):
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
+            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+            self._session_revisions[sid] = s.get("revision", 0)
             running = bool(s.get("running"))
             cid = s.get("conversationID") or ""
             custom_name = bool(s.get("customName"))
-            self._session_meta[sid] = (cid, custom_name)
-            self._session_revisions[sid] = s.get("revision", 0)
+            current_name = s.get("name") or ""
             has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
-            if not (refresh and running):
-                rev = s.get("revision", 0)
-                if rev == last_revision:
-                    return rev, running, None
-                cached = self._sse_cache.get(sid)
-                if cached is not None and cached[0] == rev:
-                    return rev, running, cached[1]
-                snapshot = dict(s)
-                snapshot["inbox"] = self.followups.snapshot(sid)
-                payload = ("data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n").encode()
-                self._sse_cache[sid] = (rev, payload)
-                return rev, running, payload
-        prepared = self._prepare_transcript_sync(sid, cid) if (cid and has_assistant) else None
-        title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
+        prepared = self._prepare_transcript_sync(sid, cid) if (running and cid and has_assistant) else None
+        title = self._resolve_conversation_title(cid) if (running and cid and not custom_name) else ""
+        needs_fallback = (running and not custom_name and current_name in ("", "新会话"))
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
-            if s.get("running"):
+            if s.get("running") and (prepared is not None or title or needs_fallback):
                 t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
                 c_changed = self._apply_conversation_title(s, title)
                 if t_changed or c_changed:
                     self._record_mutation_locked(s, is_active, force_flush=not is_active)
             rev = s.get("revision", 0)
             running = bool(s.get("running"))
-            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = rev
             if rev == last_revision:
                 return rev, running, None
@@ -1301,8 +1224,9 @@ class Gateway:
         with self.lock:
             meta = self._session_meta.get(sid)
             if meta is None:
-                s0 = self.get(sid)
+                s0, _ = self._get_live_session_locked(sid)
                 meta = (s0.get("conversationID") or "", bool(s0.get("customName")))
+                self._session_meta[sid] = meta
         effective_cid = valid_event_cid or meta[0]
         custom_name = meta[1]
         prepared = self._prepare_transcript_sync(sid, effective_cid) if effective_cid else None
@@ -1765,13 +1689,14 @@ class Gateway:
             self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
             self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
             self.db.commit()
-            self._session_meta.pop(sid, None)
-            self._session_revisions.pop(sid, None)
-            self.transcript_state.pop(sid, None)
             self.followups.invalidate(sid)
             self._sse_cache.pop(sid, None)
             self.active_sessions.pop(sid, None)
+            self._session_meta.pop(sid, None)
+            self._session_revisions.pop(sid, None)
             self.revision_cond.notify_all()
+        with self._transcript_lock:
+            self.transcript_state.pop(sid, None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1979,21 +1904,12 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     gateway.revision_cond.wait(timeout=left)
                 new_rev = gateway._session_revisions.get(sid)
-                meta = gateway._session_meta.get(sid)
             if new_rev is None:
                 break
-            if new_rev != previous:
-                try:
-                    rev, running, payload = gateway.sse_state(sid, previous, refresh=False)
-                except Failure:
-                    break
-            elif meta and meta[0] and gateway.has_transcript_update(sid, meta[0]):
-                try:
-                    rev, running, payload = gateway.sse_state(sid, previous, refresh=True)
-                except Failure:
-                    break
-            else:
-                payload = None
+            try:
+                rev, running, payload = gateway.sse_state(sid, previous)
+            except Failure:
+                break
 
     do_GET = do_POST = do_PATCH = do_DELETE = route
 

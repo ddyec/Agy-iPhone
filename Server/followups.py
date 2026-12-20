@@ -181,6 +181,17 @@ class Followups:
             self.dispatch_next(sid)
         return g.get(sid)
 
+    def mark_running_locked(self, sid, rid):
+        found = self.g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?', (rid, sid)).fetchone()
+        if not found:
+            return False
+        item = json.loads(found[0])
+        if item.get('status') != 'dispatching':
+            return False
+        item['status'] = 'running'
+        self.write(item)
+        return True
+
     def hold(self, sid, reason):
         for item in self.items(sid):
             if item['status']=='pending':
@@ -190,9 +201,12 @@ class Followups:
     def finished(self, sid, successful):
         g = self.g
         with g.lock:
+            changed = False
             for item in self.items(sid):
                 if item['status'] in ('running','delivered'):
-                    item['status']='done'; self.write(item)
+                    item['status']='done'; self.write(item); changed = True
+            if changed:
+                g.db.commit()
             if not successful:
                 self.hold(sid, '当前任务停止或出错，后续消息已暂停。')
                 return
@@ -220,4 +234,10 @@ class Followups:
                 self.hold(sid,'前一条排队消息未能执行，后续已暂停。')
             return
         with g.lock:
-            item['status']='running'; self.write(item); self.touch(sid)
+            found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?', (item['id'], sid)).fetchone()
+            if found:
+                current = json.loads(found[0])
+                if current.get('status') == 'dispatching':
+                    current['status'] = 'running'
+                    self.write(current)
+                    self.touch(sid)

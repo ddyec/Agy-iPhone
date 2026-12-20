@@ -281,6 +281,66 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
             self.assertEqual(s_meta["name"], "Updated Meta Title")
             self.assertEqual(meta_parses, 2)
 
+            # Mutate conversation_summaries.db and verify updated DB title is picked up (not stuck on stale cache)
+            with orig_connect(db_path) as cdb:
+                cdb.execute("UPDATE conversation_summaries SET title=? WHERE conversation_id=?", ("Updated DB Title", cid_db))
+                cdb.commit()
+            st = db_path.stat()
+            os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            self.g.sync_conversation_title(s_db)
+            self.assertEqual(s_db["name"], "Updated DB Title")
+            self.assertEqual(db_opens, 2)
+
+    def test_dispatch_next_fast_completion_does_not_stick_running(self):
+        """A queued followup whose turn finishes before dispatch_next resumes must end as 'done' and dispatch the next item."""
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+
+        def instant_run(run_sid, prompt):
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(run_sid)
+                live["messages"][-1]["text"] = "done:" + prompt
+                live["messages"][-1]["finalText"] = "done:" + prompt
+                live["running"] = False
+                live["modified"] = time.time()
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(run_sid, None)
+                self.g.active.discard(run_sid)
+                self.g.stopping.discard(run_sid)
+            self.g.followups.finished(run_sid, True)
+
+        self.g.run = instant_run
+        try:
+            # Hold active turn briefly so we can enqueue two followups.
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = True
+                self.g._save_locked(live)
+                self.g.active.add(sid)
+            id1 = str(uuid.uuid4())
+            id2 = str(uuid.uuid4())
+            self.g.submit(sid, {"text": "queued-1", "delivery": "queue", "requestID": id1})
+            self.g.submit(sid, {"text": "queued-2", "delivery": "queue", "requestID": id2})
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active.discard(sid)
+            self.g.followups.finished(sid, True)
+
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                items = {v["id"]: v["status"] for v in self.g.followups.items(sid)}
+                if items.get(id1) == "done" and items.get(id2) == "done" and not self.g.get(sid)["running"]:
+                    break
+                time.sleep(0.01)
+            items = {v["id"]: v["status"] for v in self.g.followups.items(sid)}
+            self.assertEqual(items.get(id1), "done")
+            self.assertEqual(items.get(id2), "done")
+        finally:
+            self.g.run = orig_run
+
     def test_sse_wakes_immediately_on_save_without_300ms_sleep(self):
         s = self.g.create({})
         sid = s["id"]
