@@ -76,8 +76,30 @@ class Gateway:
         os.chmod(self.directory / "gateway.sqlite", 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS session_summaries (id TEXT PRIMARY KEY, modified REAL NOT NULL, data TEXT NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_session_summaries_modified ON session_summaries (modified DESC)")
         self.db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, digest TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session)")
+        missing_ids = [
+            row[0]
+            for row in self.db.execute(
+                "SELECT id FROM sessions WHERE id NOT IN (SELECT id FROM session_summaries)"
+            ).fetchall()
+        ]
+        if missing_ids:
+            backfill_rows = []
+            for sid in missing_ids:
+                row = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
+                if not row:
+                    continue
+                session = json.loads(row[0])
+                backfill_rows.append(self._summary_row(session, sid=sid))
+            if backfill_rows:
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+                    backfill_rows,
+                )
         self.db.commit()
         self.followups = Followups(self)
         self.models_cache = None
@@ -96,12 +118,25 @@ class Gateway:
                 pre_invocation=self.claim_turn_context,
             )
         # Never resubmit an admitted prompt after a crash/restart.
-        for s in self.sessions():
-            if s["running"]:
-                s["running"] = False
-                s["approvals"] = []
-                s["error"] = "服务器已重启。请检查回复后再发送，未自动重试任务。"
-                self.save(s)
+        for summary in self.session_summaries():
+            if summary.get("running"):
+                with self.lock:
+                    row = self.db.execute("SELECT data FROM sessions WHERE id=?", (summary["id"],)).fetchone()
+                if row:
+                    s = json.loads(row[0])
+                    s["running"] = False
+                    s["approvals"] = []
+                    s["error"] = "服务器已重启。请检查回复后再发送，未自动重试任务。"
+                    self.save(s)
+
+    @staticmethod
+    def _summary_row(session, sid=None):
+        summary = {k: v for k, v in session.items() if k not in ("messages", "inbox")}
+        return (
+            sid if sid is not None else session["id"],
+            float(session.get("modified") or 0),
+            json.dumps(summary, ensure_ascii=False),
+        )
 
     @staticmethod
     def _normalize_session(value):
@@ -122,6 +157,10 @@ class Gateway:
     def _persist_locked(self, session):
         payload = {k: v for k, v in session.items() if k != "inbox"} if "inbox" in session else session
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session["id"], json.dumps(payload, ensure_ascii=False)))
+        self.db.execute(
+            "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+            self._summary_row(payload),
+        )
         self.db.commit()
 
     def _load_session_locked(self, sid):
@@ -201,6 +240,21 @@ class Gateway:
                     item.pop("inbox", None)
                 result.append(item)
             return sorted(result, key=lambda s: s["modified"], reverse=True)
+
+    def session_summaries(self):
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM session_summaries ORDER BY modified DESC")]
+            if not self.active_sessions:
+                return rows
+            result = []
+            for item in rows:
+                entry = self.active_sessions.get(item.get("id"))
+                if entry is not None:
+                    item = copy.deepcopy({k: v for k, v in entry["session"].items() if k not in ("messages", "inbox")})
+                else:
+                    item.pop("inbox", None)
+                result.append(item)
+            return sorted(result, key=lambda s: float(s.get("modified") or 0), reverse=True)
 
     def workspace(self, value):
         try:
@@ -401,7 +455,7 @@ class Gateway:
             raise Failure(400, "分页参数无效")
         if not self.profile_home:
             return []
-        linked = {s["conversationID"]: s["id"] for s in self.sessions() if s.get("conversationID")}
+        linked = {s["conversationID"]: s["id"] for s in self.session_summaries() if s.get("conversationID")}
         cli_dir = self.profile_home / ".gemini/antigravity-cli"
         entries = {}
         db_path = cli_dir / "conversation_summaries.db"
@@ -1120,12 +1174,13 @@ class Gateway:
             self.save(s)
             return self.get(sid)
 
-    def file_root(self, sid=None, scope="workspace", cwd=None):
-        session = self.get(sid) if sid else None
+    def file_root(self, sid=None, scope="workspace", cwd=None, session=None):
+        if session is None and sid:
+            session = self.get(sid)
         workspace = Path(self.workspace(session["cwd"] if session else cwd))
         if scope == "workspace": return workspace
         if not session: raise Failure(400, "请先选择会话")
-        if scope == "uploads": return workspace/".agy-uploads"/sid
+        if scope == "uploads": return workspace/".agy-uploads"/(sid or session["id"])
         if scope == "artifacts" and self.profile_home and session["conversationID"]:
             try: uuid.UUID(session["conversationID"])
             except (ValueError, TypeError, AttributeError): raise Failure(403, "会话产物标识无效")
@@ -1133,24 +1188,16 @@ class Gateway:
         if scope == "artifacts": return None
         raise Failure(400, "文件区域无效")
 
-    def list_files(self, sid=None, scope="workspace", path="", cwd=None):
+    def _list_dir(self, root, path="", anchor=None, prefix=(), scope="workspace", sid=None):
         import stat
         relative = Path(path)
         if relative.is_absolute() or ".." in relative.parts or "\x00" in path:
             raise Failure(403, "目录不在允许范围内")
-        root = self.file_root(sid, scope, cwd)
         result = {"root": str(root) if root else "", "path": str(relative) if str(relative) != "." else "", "entries": []}
         if root is None: return result
         descriptors = []
         try:
-            anchor = root
-            prefix = ()
-            if scope == "uploads":
-                anchor = Path(self.workspace(self.get(sid)["cwd"]))
-                prefix = (".agy-uploads", sid)
-            elif scope == "artifacts":
-                anchor = self.profile_home
-                prefix = (".gemini", "antigravity-cli", "brain", self.get(sid)["conversationID"])
+            anchor = root if anchor is None else anchor
             if any(part in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"} for part in relative.parts):
                 raise Failure(403, "不能访问凭据或内部配置目录")
             fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(fd)
@@ -1180,19 +1227,31 @@ class Gateway:
         finally:
             for fd in reversed(descriptors): os.close(fd)
 
-    def open_file(self, sid, raw, directory=False):
-        s = self.get(sid)
-        cwd = Path(self.workspace(s["cwd"]))
+    def list_files(self, sid=None, scope="workspace", path="", cwd=None):
+        relative = Path(path)
+        if relative.is_absolute() or ".." in relative.parts or "\x00" in path:
+            raise Failure(403, "目录不在允许范围内")
+        session = self.get(sid) if sid else None
+        root = self.file_root(sid, scope, cwd, session=session)
+        if root is None:
+            return {"root": "", "path": str(relative) if str(relative) != "." else "", "entries": []}
+        anchor = root
+        prefix = ()
+        if scope == "uploads":
+            anchor = root.parent.parent
+            prefix = (".agy-uploads", sid)
+        elif scope == "artifacts":
+            anchor = self.profile_home
+            prefix = (".gemini", "antigravity-cli", "brain", session["conversationID"])
+        return self._list_dir(root, path=path, anchor=anchor, prefix=prefix, scope=scope, sid=sid)
+
+    def _open_checked_file(self, cwd, raw, allowed, artifacts_root=None, directory=False):
         if not isinstance(raw, str) or "\x00" in raw or len(raw) > 8192:
             raise Failure(400, "文件路径无效")
         requested = Path(raw)
         if ".." in requested.parts:
             raise Failure(403, "文件路径不能包含父目录跳转")
         target = requested if requested.is_absolute() else cwd / requested
-        allowed = [cwd] + [Path(self.workspace(d)) for d in s.get("additionalDirs", [])]
-        artifacts_root = self.file_root(sid, "artifacts") if (self.profile_home and s["conversationID"]) else None
-        if artifacts_root is not None:
-            allowed.insert(0, artifacts_root)
         target = Path(os.path.abspath(target))
         base, components = None, None
         for root in allowed:
@@ -1245,6 +1304,17 @@ class Gateway:
         finally:
             for fd in reversed(descriptors): os.close(fd)
 
+    def open_file(self, sid, raw, directory=False):
+        s = self.get(sid)
+        cwd = Path(self.workspace(s["cwd"]))
+        if not isinstance(raw, str) or "\x00" in raw or len(raw) > 8192:
+            raise Failure(400, "文件路径无效")
+        allowed = [cwd] + [Path(self.workspace(d)) for d in s.get("additionalDirs", [])]
+        artifacts_root = self.file_root(sid, "artifacts", session=s) if (self.profile_home and s["conversationID"]) else None
+        if artifacts_root is not None:
+            allowed.insert(0, artifacts_root)
+        return self._open_checked_file(cwd, raw, allowed, artifacts_root=artifacts_root, directory=directory)
+
     def project_snapshot(self, sid, raw="", allow_running=False):
         import zipfile
         session = self.get(sid)
@@ -1256,9 +1326,10 @@ class Gateway:
             target = cwd
         if ".." in target.parts or not (target == cwd or cwd in target.parents):
             raise Failure(403, "只能同步当前会话的项目目录")
-        self.open_file(sid, str(target), directory=True)
+        self._open_checked_file(cwd, str(target), [cwd], directory=True)
         relative_root = target.relative_to(cwd)
         excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".build", ".swiftpm", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
+        private_roots = [self.directory.resolve()] + ([self.profile_home] if self.profile_home else [])
         archive = tempfile.TemporaryFile(mode="w+b")
         total, count = 0, 0
         queue = [relative_root]
@@ -1266,11 +1337,11 @@ class Gateway:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
                 while queue:
                     directory = queue.pop()
-                    listing = self.list_files(sid, path=str(directory))
+                    listing = self._list_dir(cwd, path=str(directory))
                     for entry in listing["entries"]:
                         name = entry["name"]
                         candidate = Path(entry["path"])
-                        if any(private == candidate or private in candidate.parents for private in [self.directory.resolve()] + ([self.profile_home] if self.profile_home else [])): continue
+                        if any(private == candidate or private in candidate.parents for private in private_roots): continue
                         if name in excluded or name.startswith(".env") or name.endswith((".pem", ".key", ".pfx", ".p12")): continue
                         count += 1
                         if count > 5000: raise Failure(413, "项目快照最多 5000 项，请选择更小的项目目录")
@@ -1279,7 +1350,7 @@ class Gateway:
                             queue.append(relative)
                             output.writestr(relative.relative_to(relative_root).as_posix()+"/", b"")
                         else:
-                            stream, _, size = self.open_file(sid, str(cwd/relative))
+                            stream, _, size = self._open_checked_file(cwd, str(cwd/relative), [cwd])
                             with stream:
                                 total += size
                                 if total > MAX_FILE: raise Failure(413, "项目快照最多 25 MiB，请选择更小的项目目录")
@@ -1301,6 +1372,7 @@ class Gateway:
             if self.get(sid)["running"] or sid in self.active:
                 raise Failure(409, "请先停止任务")
             self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
+            self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
             self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
             self.db.commit()
             self.followups.invalidate(sid)
@@ -1392,8 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, gateway.limits(refresh=query.get("refresh") == ["1"]))
             if path == "/v1/sessions":
                 if self.command == "GET":
-                    sessions = [{k: v for k, v in s.items() if k != "messages"} for s in gateway.sessions()]
-                    return self.respond(200, {"sessions": sessions})
+                    return self.respond(200, {"sessions": gateway.session_summaries()})
                 if self.command == "POST":
                     return self.respond(201, gateway.create(body))
             inbox = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/inbox/([a-f0-9-]{36})", path)

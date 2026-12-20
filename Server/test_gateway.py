@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
@@ -407,6 +408,106 @@ class GatewayTests(unittest.TestCase):
                 self.g._save_locked(live)
                 self.g.active_sessions.pop(sid, None)
                 self.g.active.discard(sid)
+
+    def test_session_summaries_parity_ordering_and_delete(self):
+        s1 = self.g.create({})
+        s2 = self.g.create({})
+        s3 = self.g.create({})
+        s1["modified"] = 100.0
+        s1["messages"] = [{"id": "m1", "role": "user", "text": "x" * 10000}]
+        s1.pop("conversationID", None)
+        self.g.save(s1)
+        s2["modified"] = 300.0
+        s2["messages"] = [{"id": "m2", "role": "assistant", "text": "y" * 10000}]
+        self.g.save(s2)
+        s3["modified"] = 300.0
+        s3["messages"] = [{"id": "m3", "role": "user", "text": "z"}]
+        self.g.save(s3)
+
+        summaries = self.g.session_summaries()
+        expected = [{k: v for k, v in s.items() if k != "messages"} for s in self.g.sessions()]
+        self.assertEqual([s["modified"] for s in summaries], [300.0, 300.0, 100.0])
+        self.assertEqual({s["id"] for s in summaries[:2]}, {s2["id"], s3["id"]})
+        self.assertEqual(summaries[-1]["id"], s1["id"])
+        self.assertNotIn("conversationID", summaries[-1])
+        self.assertEqual({s["id"]: s for s in summaries}, {s["id"]: s for s in expected})
+        for s in summaries:
+            self.assertNotIn("messages", s)
+
+        # Updating modified moves the session to the top of session_summaries.
+        s1["modified"] = 500.0
+        self.g.save(s1)
+        self.assertEqual(self.g.session_summaries()[0]["id"], s1["id"])
+
+        # Verify GET /v1/sessions returns exact parity with session_summaries().
+        server = Server(("127.0.0.1", 0), self.g)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+        try:
+            req = urllib.request.Request(base + "/v1/sessions", headers={"Authorization": "Bearer " + self.g.key})
+            with urllib.request.urlopen(req, timeout=4) as response:
+                payload = json.load(response)["sessions"]
+            self.assertEqual(payload, self.g.session_summaries())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+        # Deleting a session removes it from both sessions and session_summaries.
+        self.g.delete(s2["id"])
+        self.assertNotIn(s2["id"], [s["id"] for s in self.g.session_summaries()])
+        row = self.g.db.execute("SELECT id FROM session_summaries WHERE id=?", (s2["id"],)).fetchone()
+        self.assertIsNone(row)
+
+    def test_session_summaries_backfill_on_legacy_database(self):
+        legacy_dir = self.root / "legacy-db"
+        legacy_dir.mkdir(mode=0o700)
+        db_path = legacy_dir / "gateway.sqlite"
+        idle_id = str(uuid.uuid4())
+        running_id = str(uuid.uuid4())
+        cid = "12345678-1234-1234-1234-123456789abc"
+        idle_session = {
+            "id": idle_id, "name": "Idle Legacy", "cwd": str(self.root), "model": "test-model",
+            "mode": "plan", "baseModel": "test-model", "effort": "", "approvalMode": "legacy",
+            "approvals": [], "additionalDirs": [], "sandbox": False, "agent": "",
+            "modified": 250.0, "messages": [{"id": "u1", "role": "user", "text": "hello"}],
+            "running": False, "conversationID": cid, "error": "", "revision": 2,
+        }
+        running_session = {
+            "id": running_id, "name": "Running Legacy", "cwd": str(self.root), "model": "test-model",
+            "mode": "plan", "baseModel": "test-model", "effort": "", "approvalMode": "legacy",
+            "approvals": [{"id": "a1"}], "additionalDirs": [], "sandbox": False, "agent": "",
+            "modified": 150.0, "messages": [{"id": "u2", "role": "user", "text": "in flight"}],
+            "running": True, "error": "", "revision": 4,
+        }
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            conn.execute("INSERT INTO sessions VALUES (?, ?)", (idle_id, json.dumps(idle_session, ensure_ascii=False)))
+            conn.execute("INSERT INTO sessions VALUES (?, ?)", (running_id, json.dumps(running_session, ensure_ascii=False)))
+            conn.commit()
+        finally:
+            conn.close()
+
+        upgraded = Gateway(legacy_dir, "k" * 48, self.g.binary, [self.root])
+        try:
+            summaries = upgraded.session_summaries()
+            self.assertEqual([s["id"] for s in summaries], [idle_id, running_id])
+            for s in summaries:
+                self.assertNotIn("messages", s)
+            self.assertEqual(summaries[0]["conversationID"], cid)
+            self.assertFalse(summaries[1]["running"])
+            self.assertEqual(summaries[1]["approvals"], [])
+            self.assertIn("重启", summaries[1]["error"])
+            self.assertNotIn("conversationID", summaries[1])
+
+            # Full session row retains its messages and recovered state.
+            recovered = upgraded.get(running_id)
+            self.assertFalse(recovered["running"])
+            self.assertEqual(recovered["messages"], running_session["messages"])
+        finally:
+            upgraded.db.close()
 
 
 if __name__ == "__main__":
