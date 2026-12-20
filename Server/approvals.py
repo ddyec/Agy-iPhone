@@ -32,12 +32,12 @@ class ApprovalBridge:
                         event_name = value.get("event", "")
                         with bridge.lock:
                             sid = bridge.tokens.get(value.get("token", ""))
-                            steps = []
-                            if sid is not None:
-                                if event_name == "PreInvocation" and bridge.pre_invocation:
-                                    steps.extend(bridge.pre_invocation(sid))
-                                if bridge.guidance:
-                                    steps.extend(bridge.guidance(sid))
+                        steps = []
+                        if sid is not None:
+                            if event_name == "PreInvocation" and bridge.pre_invocation:
+                                steps.extend(bridge.pre_invocation(sid))
+                            if bridge.guidance:
+                                steps.extend(bridge.guidance(sid))
                         self.wfile.write(json.dumps({"injectSteps": steps}, ensure_ascii=False).encode() + b"\n")
                         return
                     reply = bridge.wait(value.get("token", ""), value.get("payload", {}))

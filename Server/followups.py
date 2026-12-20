@@ -99,13 +99,27 @@ class Followups:
                 raise Failure(503, '引导需要本轮使用 Restriction 或 Turbo 策略；旧版策略可使用排队')
             if sum(v['status'] in ('pending','held','unknown','dispatching','running') for v in self.items(sid))>=20:
                 raise Failure(409, '待处理消息已达 20 条，请先处理或取消')
-            prompt = self.prepare(sid,body)
+        prompt = self.prepare(sid,body)
+        should_dispatch = False
+        with g.lock:
+            old = g.db.execute('SELECT session,data FROM inbox WHERE id=?',(rid,)).fetchone()
+            if old:
+                item = json.loads(old[1])
+                if old[0]!=sid or item['digest']!=digest: raise Failure(409, '请求编号已用于另一条消息')
+                return g.get(sid)
+            if g.db.execute('SELECT 1 FROM requests WHERE id=?',(rid,)).fetchone(): raise Failure(409, '请求编号已使用')
+            if mode=='steer' and (g.review is None or g.get(sid).get('approvalMode')=='legacy'):
+                raise Failure(503, '引导需要本轮使用 Restriction 或 Turbo 策略；旧版策略可使用排队')
+            if sum(v['status'] in ('pending','held','unknown','dispatching','running') for v in self.items(sid))>=20:
+                raise Failure(409, '待处理消息已达 20 条，请先处理或取消')
             item = dict(id=rid, sessionID=sid, delivery=mode, status='pending', text=body.get('text',''),
                         createdAt=time.time(), error='', attachmentCount=len(body.get('attachments',[]))+len(body.get('references',[])),
                         body=body, prompt=prompt, digest=digest)
             self.write(item); self.touch(sid)
-            if not g.get(sid)['running'] and sid not in g.active: self.dispatch_next(sid)
-            return g.get(sid)
+            should_dispatch = not g.get(sid)['running'] and sid not in g.active
+        if should_dispatch:
+            self.dispatch_next(sid)
+        return g.get(sid)
 
     def claim(self, sid):
         g = self.g
@@ -132,23 +146,40 @@ class Followups:
     def change(self, sid, rid, action):
         g = self.g
         Failure = g.failure_type
+        if action not in ('cancel', 'resume'):
+            raise Failure(400, '操作无效')
+        if action == 'cancel':
+            with g.lock:
+                g.get(sid)
+                found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
+                if not found: raise Failure(404, '待处理消息不存在')
+                item=json.loads(found[0])
+                if item['status']=='cancelled': return g.get(sid)
+                if item['status'] not in ('pending','held'): raise Failure(409, '这条消息已递交或结果待确认，无法取消')
+                item['status']='cancelled'
+                self.write(item); self.touch(sid)
+                return g.get(sid)
         with g.lock:
             g.get(sid)
             found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
             if not found: raise Failure(404, '待处理消息不存在')
             item=json.loads(found[0])
-            if action=='cancel':
-                if item['status']=='cancelled': return g.get(sid)
-                if item['status'] not in ('pending','held'): raise Failure(409, '这条消息已递交或结果待确认，无法取消')
-                item['status']='cancelled'
-            elif action=='resume':
-                if item['status']!='held': raise Failure(409, '请先核对递交结果，不能自动重发')
-                self.prepare(sid,item['body'])
-                item['status']='pending'; item['error']=''
-            else: raise Failure(400,'操作无效')
+            if item['status']!='held': raise Failure(409, '请先核对递交结果，不能自动重发')
+            item_body=item['body']
+        self.prepare(sid,item_body)
+        should_dispatch = False
+        with g.lock:
+            g.get(sid)
+            found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
+            if not found: raise Failure(404, '待处理消息不存在')
+            item=json.loads(found[0])
+            if item['status']!='held': raise Failure(409, '请先核对递交结果，不能自动重发')
+            item['status']='pending'; item['error']=''
             self.write(item); self.touch(sid)
-            if action=='resume' and not g.get(sid)['running'] and sid not in g.active: self.dispatch_next(sid)
-            return g.get(sid)
+            should_dispatch = not g.get(sid)['running'] and sid not in g.active
+        if should_dispatch:
+            self.dispatch_next(sid)
+        return g.get(sid)
 
     def hold(self, sid, reason):
         for item in self.items(sid):
@@ -164,24 +195,29 @@ class Followups:
                     item['status']='done'; self.write(item)
             if not successful:
                 self.hold(sid, '当前任务停止或出错，后续消息已暂停。')
-            else: self.dispatch_next(sid)
+                return
+        self.dispatch_next(sid)
 
     def dispatch_next(self, sid):
         g = self.g
-        # Called with the gateway RLock held: no competing admission can steal
-        # the idle slot between selecting a queued message and its submit.
-        if g.get(sid)['running'] or sid in g.active: return
-        candidates = [v for v in self.items(sid) if v['status']=='pending']
-        if not candidates: return
-        item = candidates[0]
-        item['status']='dispatching'; self.write(item); g.db.commit()
-        body = dict(item['body']); body.pop('delivery',None)
+        with g.lock:
+            if g.get(sid)['running'] or sid in g.active: return
+            items = self.items(sid)
+            if any(v['status']=='dispatching' for v in items): return
+            candidates = [v for v in items if v['status']=='pending']
+            if not candidates: return
+            item = candidates[0]
+            item['status']='dispatching'; self.write(item); g.db.commit()
+            body = dict(item['body']); body.pop('delivery',None)
         try:
             g.submit(sid,body)
-            item['status']='running'; self.write(item); self.touch(sid)
         except Exception:
-            admitted = g.db.execute('SELECT 1 FROM requests WHERE id=?',(item['id'],)).fetchone()
-            item['status']='unknown' if admitted else 'held'
-            item['error']='递交结果待确认，请核对会话。' if admitted else '自动接续未执行，请核对文件和会话后继续。'
-            self.write(item)
-            self.hold(sid,'前一条排队消息未能执行，后续已暂停。')
+            with g.lock:
+                admitted = g.db.execute('SELECT 1 FROM requests WHERE id=?',(item['id'],)).fetchone()
+                item['status']='unknown' if admitted else 'held'
+                item['error']='递交结果待确认，请核对会话。' if admitted else '自动接续未执行，请核对文件和会话后继续。'
+                self.write(item)
+                self.hold(sid,'前一条排队消息未能执行，后续已暂停。')
+            return
+        with g.lock:
+            item['status']='running'; self.write(item); self.touch(sid)
