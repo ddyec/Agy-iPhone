@@ -75,11 +75,51 @@ struct PiModel: Codable, Identifiable, Hashable {
 
 struct ChatMessage: Codable, Identifiable, Equatable {
     var id: String
-    var value: WireValue
+    var value: WireValue {
+        didSet {
+            let normalized = Self.normalizeContent(for: value)
+            content = normalized
+            text = Self.extractText(from: normalized)
+        }
+    }
     var role: String { value["role"].string }
-    var content: [WireValue] {
-        if case .string(let text) = value["content"] { return [.object(["type": .string("text"), "text": .string(text)])] }
-        if role == "bashExecution" {
+    private(set) var content: [WireValue]
+    private(set) var text: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, value
+    }
+
+    init(id: String, value: WireValue) {
+        self.id = id
+        self.value = value
+        let normalized = Self.normalizeContent(for: value)
+        self.content = normalized
+        self.text = Self.extractText(from: normalized)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let value = try container.decode(WireValue.self, forKey: .value)
+        self.init(id: id, value: value)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(value, forKey: .value)
+    }
+
+    static func == (lhs: ChatMessage, rhs: ChatMessage) -> Bool {
+        lhs.id == rhs.id && lhs.value == rhs.value
+    }
+
+    private static func normalizeContent(for value: WireValue) -> [WireValue] {
+        if case .string(let text) = value["content"] {
+            return [.object(["type": .string("text"), "text": .string(text)])]
+        }
+        if value["role"].string == "bashExecution" {
             return [.object(["type": .string("text"), "text": .string("```shell\n" + value["command"].string + "\n" + value["output"].string + "\n```")])]
         }
         return value["content"].array.map { block in
@@ -96,7 +136,24 @@ struct ChatMessage: Codable, Identifiable, Equatable {
             return .object(fields)
         }
     }
-    var text: String { content.filter { $0["type"].string == "text" }.map { $0["text"].string }.joined(separator: "\n") }
+
+    private static func extractText(from content: [WireValue]) -> String {
+        var first: String?
+        var parts: [String]?
+        for block in content where block["type"].string == "text" {
+            let value = block["text"].string
+            if parts != nil {
+                parts!.append(value)
+            } else if let existing = first {
+                parts = [existing, value]
+            } else {
+                first = value
+            }
+        }
+        if let parts { return parts.joined(separator: "\n") }
+        return first ?? ""
+    }
+
     var identity: String {
         // SDK message timestamps survive snapshots and SSE; toolCallId identifies results.
         role + ":" + value["timestamp"].pretty + ":" + value["toolCallId"].string

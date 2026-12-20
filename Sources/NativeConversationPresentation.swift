@@ -38,85 +38,93 @@ struct NativeToolBrief: Equatable {
 }
 
 enum NativeConversationPresentation {
+    static func isTurnBoundary(_ message: ChatMessage) -> Bool {
+        message.role == "user" && message.value["presentationKind"].string != "guidance"
+    }
+
+    static func buildTurn(_ group: [ChatMessage], active: Bool) -> NativeConversationTurn {
+        precondition(!group.isEmpty, "Turn group must not be empty")
+        let user = group.first?.role == "user" ? group.first : nil
+        var process = user == nil ? group : Array(group.dropFirst())
+        var finalMessage: ChatMessage?
+        // Only the trailing assistant response after all tool results can be
+        // final. Do not promote an earlier progress message or running text.
+        if !active, let last = process.last, last.role == "assistant",
+           !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !["summary", "thinking"].contains(last.value["presentationKind"].string),
+           !last.content.contains(where: { $0["type"].string == "toolCall" }) {
+            finalMessage = process.removeLast()
+        }
+        let sec = sections(process)
+        let thinking = sec.filter { $0.kind == .thinking }.flatMap(\.messages)
+        let exec = sec.filter { $0.kind != .thinking }
+        let tools = exec.filter { $0.kind == .tools }.flatMap(\.messages)
+        let diffs = active ? [] : fileDiffStats(from: tools)
+        let svgs: [String]
+        if active || tools.isEmpty {
+            svgs = []
+        } else {
+            let conclusionText = finalMessage?.text ?? ""
+            if conclusionText.lowercased().contains(".svg") {
+                svgs = []
+            } else {
+                var seen = Set(NativeMediaReferences.svgs(conclusionText))
+                var found: [String] = []
+                for msg in tools {
+                    for svg in NativeMediaReferences.writtenSVG(msg) where seen.insert(svg).inserted {
+                        found.append(svg)
+                    }
+                }
+                svgs = found
+            }
+        }
+        var hasher = Hasher()
+        hasher.combine(group.first!.id)
+        hasher.combine(active)
+        hasher.combine(user?.id)
+        hasher.combine(user?.text.utf8.count ?? 0)
+        hasher.combine(process.count)
+        for item in process {
+            hasher.combine(item.id)
+            hasher.combine(item.value["toolState"].string)
+            hasher.combine(item.value["isError"].bool)
+            hasher.combine(item.value["toolOutput"].string.utf8.count)
+            hasher.combine(item.text.utf8.count)
+            if active {
+                hasher.combine(item.text.suffix(24))
+            }
+        }
+        hasher.combine(finalMessage?.id)
+        hasher.combine(finalMessage?.text.utf8.count ?? 0)
+        if let tail = finalMessage?.text.suffix(24) {
+            hasher.combine(tail)
+        }
+        return NativeConversationTurn(
+            id: group.first!.id,
+            user: user,
+            process: process,
+            conclusion: finalMessage,
+            running: active,
+            sections: sec,
+            thinkingMessages: thinking,
+            executionSections: exec,
+            toolMessages: tools,
+            fileChanges: diffs,
+            surfacedToolSVGs: svgs,
+            fingerprint: hasher.finalize()
+        )
+    }
+
     static func turns(_ messages: [ChatMessage], live: ChatMessage?, running: Bool) -> [NativeConversationTurn] {
         var all = messages
         if let live { all.append(live) }
         var groups: [[ChatMessage]] = []
         for message in all {
-            if groups.isEmpty || (message.role == "user" && message.value["presentationKind"].string != "guidance") { groups.append([]) }
+            if groups.isEmpty || isTurnBoundary(message) { groups.append([]) }
             groups[groups.count - 1].append(message)
         }
         return groups.enumerated().map { index, group in
-            let active = running && index == groups.count - 1
-            let user = group.first?.role == "user" ? group.first : nil
-            var process = user == nil ? group : Array(group.dropFirst())
-            var finalMessage: ChatMessage?
-            // Only the trailing assistant response after all tool results can be
-            // final. Do not promote an earlier progress message or running text.
-            if !active, let last = process.last, last.role == "assistant",
-               !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !["summary", "thinking"].contains(last.value["presentationKind"].string),
-               !last.content.contains(where: { $0["type"].string == "toolCall" }) {
-                finalMessage = process.removeLast()
-            }
-            let sec = sections(process)
-            let thinking = sec.filter { $0.kind == .thinking }.flatMap(\.messages)
-            let exec = sec.filter { $0.kind != .thinking }
-            let tools = exec.filter { $0.kind == .tools }.flatMap(\.messages)
-            let diffs = active ? [] : fileDiffStats(from: tools)
-            let svgs: [String]
-            if active || tools.isEmpty {
-                svgs = []
-            } else {
-                let conclusionText = finalMessage?.text ?? ""
-                if conclusionText.lowercased().contains(".svg") {
-                    svgs = []
-                } else {
-                    var seen = Set(NativeMediaReferences.svgs(conclusionText))
-                    var found: [String] = []
-                    for msg in tools {
-                        for svg in NativeMediaReferences.writtenSVG(msg) where seen.insert(svg).inserted {
-                            found.append(svg)
-                        }
-                    }
-                    svgs = found
-                }
-            }
-            var hasher = Hasher()
-            hasher.combine(group.first!.id)
-            hasher.combine(active)
-            hasher.combine(user?.id)
-            hasher.combine(user?.text.utf8.count ?? 0)
-            hasher.combine(process.count)
-            for item in process {
-                hasher.combine(item.id)
-                hasher.combine(item.value["toolState"].string)
-                hasher.combine(item.value["isError"].bool)
-                hasher.combine(item.value["toolOutput"].string.utf8.count)
-                hasher.combine(item.text.utf8.count)
-                if active {
-                    hasher.combine(item.text.suffix(24))
-                }
-            }
-            hasher.combine(finalMessage?.id)
-            hasher.combine(finalMessage?.text.utf8.count ?? 0)
-            if let tail = finalMessage?.text.suffix(24) {
-                hasher.combine(tail)
-            }
-            return NativeConversationTurn(
-                id: group.first!.id,
-                user: user,
-                process: process,
-                conclusion: finalMessage,
-                running: active,
-                sections: sec,
-                thinkingMessages: thinking,
-                executionSections: exec,
-                toolMessages: tools,
-                fileChanges: diffs,
-                surfacedToolSVGs: svgs,
-                fingerprint: hasher.finalize()
-            )
+            buildTurn(group, active: running && index == groups.count - 1)
         }
     }
 
@@ -560,5 +568,265 @@ extension NativeConversationPresentation {
             }
         }
         return result
+    }
+}
+
+struct NativeConversationPresentationCache {
+    struct RebuildStats: Equatable {
+        var reusedTurns: Int = 0
+        var rebuiltTurns: Int = 0
+        var reusedMessages: Int = 0
+        var recomputedMessages: Int = 0
+    }
+
+    private struct CachedPresentedMessage {
+        let fingerprint: Int
+        let items: [ChatMessage]
+        let startsNewTurn: Bool
+        let hasInternalBoundary: Bool
+    }
+
+    private struct CachedTurnEntry {
+        let turn: NativeConversationTurn
+        let groupFingerprint: Int
+        let active: Bool
+    }
+
+    private struct TurnGroupDescriptor {
+        let turnID: String
+        let start: Int
+        var end: Int
+        var hasher: Hasher
+    }
+
+    private(set) var presentedMessages: [ChatMessage] = []
+    private(set) var turns: [NativeConversationTurn] = []
+    private(set) var lastRebuildStats = RebuildStats()
+
+    private var presentedMessageCache: [String: CachedPresentedMessage] = [:]
+    private var cachedTurnEntries: [CachedTurnEntry] = []
+    private var lastSessionID = ""
+    private var lastRevision = -1
+    private var lastRunning = false
+
+    var cachedMessageCount: Int { presentedMessageCache.count }
+    var cachedTurnCount: Int { cachedTurnEntries.count }
+
+    static func messageFingerprint(_ m: AGYMessage) -> Int {
+        var h = Hasher()
+        h.combine(m.id)
+        h.combine(m.role)
+        h.combine(m.text.utf8.count)
+        h.combine(m.text.suffix(16))
+        h.combine(m.finalText?.utf8.count ?? -1)
+        if let finalText = m.finalText {
+            h.combine(finalText.suffix(16))
+        }
+        h.combine(m.tools?.count ?? 0)
+        if let tools = m.tools {
+            for t in tools {
+                h.combine(t.id)
+                h.combine(t.name)
+                h.combine(t.state)
+                h.combine(t.output.utf8.count)
+                h.combine(t.output.suffix(16))
+                h.combine(t.isError)
+                if case .object(let params) = t.parameters {
+                    h.combine(params.count)
+                }
+            }
+        }
+        h.combine(m.steps?.count ?? 0)
+        if let lastStep = m.steps?.last {
+            h.combine(lastStep.index)
+            h.combine(lastStep.text.utf8.count)
+            h.combine(lastStep.text.suffix(16))
+            h.combine(lastStep.thinking?.utf8.count ?? -1)
+            if let thinking = lastStep.thinking {
+                h.combine(thinking.suffix(16))
+            }
+        }
+        h.combine(m.guidance?.count ?? 0)
+        if let guidance = m.guidance {
+            for g in guidance {
+                h.combine(g.id)
+                h.combine(g.index)
+                h.combine(g.text.utf8.count)
+                h.combine(g.text.suffix(16))
+            }
+        }
+        h.combine(m.attachments?.count ?? 0)
+        if let attachments = m.attachments {
+            for a in attachments {
+                h.combine(a.id)
+                h.combine(a.path ?? "")
+            }
+        }
+        return h.finalize()
+    }
+
+    mutating func clear(keepingCapacity: Bool = false) {
+        presentedMessages.removeAll(keepingCapacity: keepingCapacity)
+        turns.removeAll(keepingCapacity: keepingCapacity)
+        presentedMessageCache.removeAll(keepingCapacity: keepingCapacity)
+        cachedTurnEntries.removeAll(keepingCapacity: keepingCapacity)
+        lastSessionID = ""
+        lastRevision = -1
+        lastRunning = false
+        lastRebuildStats = RebuildStats()
+    }
+
+    mutating func update(session: AGYSession?) {
+        guard let s = session else {
+            clear(keepingCapacity: false)
+            return
+        }
+        if s.id == lastSessionID && s.revision == lastRevision && s.running == lastRunning {
+            lastRebuildStats = RebuildStats(
+                reusedTurns: turns.count,
+                rebuiltTurns: 0,
+                reusedMessages: presentedMessages.count,
+                recomputedMessages: 0
+            )
+            return
+        }
+        if s.id != lastSessionID {
+            presentedMessageCache.removeAll(keepingCapacity: true)
+            cachedTurnEntries.removeAll(keepingCapacity: true)
+            lastRevision = -1
+            lastRunning = false
+        }
+
+        var stats = RebuildStats()
+        let rawMessages = s.messages ?? []
+        var flat: [ChatMessage] = []
+        flat.reserveCapacity(max(presentedMessages.count, rawMessages.count * 2))
+
+        var groups: [TurnGroupDescriptor] = []
+        groups.reserveCapacity(max(cachedTurnEntries.count, rawMessages.count / 2 + 1))
+
+        for msg in rawMessages {
+            let fp = Self.messageFingerprint(msg)
+            let entry: CachedPresentedMessage
+            if let hit = presentedMessageCache[msg.id], hit.fingerprint == fp {
+                entry = hit
+                stats.reusedMessages += 1
+            } else {
+                let items = msg.presented
+                let startsNewTurn = items.first.map(NativeConversationPresentation.isTurnBoundary) ?? false
+                let hasInternalBoundary = items.count > 1 && items.dropFirst().contains(where: NativeConversationPresentation.isTurnBoundary)
+                entry = CachedPresentedMessage(
+                    fingerprint: fp,
+                    items: items,
+                    startsNewTurn: startsNewTurn,
+                    hasInternalBoundary: hasInternalBoundary
+                )
+                presentedMessageCache[msg.id] = entry
+                stats.recomputedMessages += 1
+            }
+
+            guard !entry.items.isEmpty else { continue }
+            let itemStart = flat.count
+            flat.append(contentsOf: entry.items)
+            let itemEnd = flat.count
+
+            if !entry.hasInternalBoundary {
+                if groups.isEmpty || entry.startsNewTurn {
+                    var hasher = Hasher()
+                    hasher.combine(msg.id)
+                    hasher.combine(fp)
+                    groups.append(TurnGroupDescriptor(
+                        turnID: entry.items[0].id,
+                        start: itemStart,
+                        end: itemEnd,
+                        hasher: hasher
+                    ))
+                } else {
+                    groups[groups.count - 1].end = itemEnd
+                    groups[groups.count - 1].hasher.combine(msg.id)
+                    groups[groups.count - 1].hasher.combine(fp)
+                }
+            } else {
+                for (offset, item) in entry.items.enumerated() {
+                    let pos = itemStart + offset
+                    if groups.isEmpty || NativeConversationPresentation.isTurnBoundary(item) {
+                        var hasher = Hasher()
+                        hasher.combine(msg.id)
+                        hasher.combine(fp)
+                        hasher.combine(offset)
+                        hasher.combine(item.id)
+                        groups.append(TurnGroupDescriptor(
+                            turnID: item.id,
+                            start: pos,
+                            end: pos + 1,
+                            hasher: hasher
+                        ))
+                    } else {
+                        groups[groups.count - 1].end = pos + 1
+                        groups[groups.count - 1].hasher.combine(msg.id)
+                        groups[groups.count - 1].hasher.combine(fp)
+                        groups[groups.count - 1].hasher.combine(offset)
+                        groups[groups.count - 1].hasher.combine(item.id)
+                    }
+                }
+            }
+        }
+
+        let oldEntries = cachedTurnEntries
+        var oldEntriesByID: [String: CachedTurnEntry]?
+        var newEntries: [CachedTurnEntry] = []
+        newEntries.reserveCapacity(groups.count)
+        var newTurns: [NativeConversationTurn] = []
+        newTurns.reserveCapacity(groups.count)
+
+        let totalGroups = groups.count
+        for index in 0..<totalGroups {
+            var group = groups[index]
+            group.hasher.combine(group.end - group.start)
+            let groupFP = group.hasher.finalize()
+            let isActive = s.running && index == totalGroups - 1
+
+            if index < oldEntries.count && oldEntries[index].turn.id == group.turnID {
+                let candidate = oldEntries[index]
+                if candidate.groupFingerprint == groupFP && candidate.active == isActive {
+                    newEntries.append(candidate)
+                    newTurns.append(candidate.turn)
+                    stats.reusedTurns += 1
+                    continue
+                }
+            } else if !oldEntries.isEmpty {
+                if oldEntriesByID == nil {
+                    var map: [String: CachedTurnEntry] = [:]
+                    map.reserveCapacity(oldEntries.count)
+                    for entry in oldEntries {
+                        map[entry.turn.id] = entry
+                    }
+                    oldEntriesByID = map
+                }
+                if let hit = oldEntriesByID?[group.turnID],
+                   hit.groupFingerprint == groupFP,
+                   hit.active == isActive {
+                    newEntries.append(hit)
+                    newTurns.append(hit.turn)
+                    stats.reusedTurns += 1
+                    continue
+                }
+            }
+
+            let slice = Array(flat[group.start..<group.end])
+            let built = NativeConversationPresentation.buildTurn(slice, active: isActive)
+            let cached = CachedTurnEntry(turn: built, groupFingerprint: groupFP, active: isActive)
+            newEntries.append(cached)
+            newTurns.append(built)
+            stats.rebuiltTurns += 1
+        }
+
+        presentedMessages = flat
+        turns = newTurns
+        cachedTurnEntries = newEntries
+        lastSessionID = s.id
+        lastRevision = s.revision
+        lastRunning = s.running
+        lastRebuildStats = stats
     }
 }
