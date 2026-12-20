@@ -76,8 +76,29 @@ class Gateway:
         os.chmod(self.directory / "gateway.sqlite", 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS session_summaries (id TEXT PRIMARY KEY, modified REAL NOT NULL, data TEXT NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_session_summaries_modified ON session_summaries (modified DESC)")
         self.db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, digest TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)")
+        missing_ids = [
+            row[0]
+            for row in self.db.execute(
+                "SELECT id FROM sessions WHERE id NOT IN (SELECT id FROM session_summaries)"
+            ).fetchall()
+        ]
+        if missing_ids:
+            backfill_rows = []
+            for sid in missing_ids:
+                row = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
+                if not row:
+                    continue
+                session = json.loads(row[0])
+                backfill_rows.append(self._summary_row(session, sid=sid))
+            if backfill_rows:
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+                    backfill_rows,
+                )
         self.db.commit()
         self.followups = Followups(self)
         self.models_cache = None
@@ -96,12 +117,25 @@ class Gateway:
                 pre_invocation=self.claim_turn_context,
             )
         # Never resubmit an admitted prompt after a crash/restart.
-        for s in self.sessions():
-            if s["running"]:
-                s["running"] = False
-                s["approvals"] = []
-                s["error"] = "服务器已重启。请检查回复后再发送，未自动重试任务。"
-                self.save(s)
+        for summary in self.session_summaries():
+            if summary.get("running"):
+                with self.lock:
+                    row = self.db.execute("SELECT data FROM sessions WHERE id=?", (summary["id"],)).fetchone()
+                if row:
+                    s = json.loads(row[0])
+                    s["running"] = False
+                    s["approvals"] = []
+                    s["error"] = "服务器已重启。请检查回复后再发送，未自动重试任务。"
+                    self.save(s)
+
+    @staticmethod
+    def _summary_row(session, sid=None):
+        summary = {k: v for k, v in session.items() if k not in ("messages", "inbox")}
+        return (
+            sid if sid is not None else session["id"],
+            float(session.get("modified") or 0),
+            json.dumps(summary, ensure_ascii=False),
+        )
 
     @staticmethod
     def _normalize_session(value):
@@ -122,6 +156,10 @@ class Gateway:
     def _persist_locked(self, session):
         payload = {k: v for k, v in session.items() if k != "inbox"} if "inbox" in session else session
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session["id"], json.dumps(payload, ensure_ascii=False)))
+        self.db.execute(
+            "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+            self._summary_row(payload),
+        )
         self.db.commit()
 
     def _load_session_locked(self, sid):
@@ -201,6 +239,21 @@ class Gateway:
                     item.pop("inbox", None)
                 result.append(item)
             return sorted(result, key=lambda s: s["modified"], reverse=True)
+
+    def session_summaries(self):
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM session_summaries ORDER BY modified DESC")]
+            if not self.active_sessions:
+                return rows
+            result = []
+            for item in rows:
+                entry = self.active_sessions.get(item.get("id"))
+                if entry is not None:
+                    item = copy.deepcopy({k: v for k, v in entry["session"].items() if k not in ("messages", "inbox")})
+                else:
+                    item.pop("inbox", None)
+                result.append(item)
+            return sorted(result, key=lambda s: float(s.get("modified") or 0), reverse=True)
 
     def workspace(self, value):
         try:
@@ -401,7 +454,7 @@ class Gateway:
             raise Failure(400, "分页参数无效")
         if not self.profile_home:
             return []
-        linked = {s["conversationID"]: s["id"] for s in self.sessions() if s.get("conversationID")}
+        linked = {s["conversationID"]: s["id"] for s in self.session_summaries() if s.get("conversationID")}
         cli_dir = self.profile_home / ".gemini/antigravity-cli"
         entries = {}
         db_path = cli_dir / "conversation_summaries.db"
@@ -1301,6 +1354,7 @@ class Gateway:
             if self.get(sid)["running"] or sid in self.active:
                 raise Failure(409, "请先停止任务")
             self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
+            self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
             self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
             self.db.commit()
             self.followups.invalidate(sid)
@@ -1392,8 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, gateway.limits(refresh=query.get("refresh") == ["1"]))
             if path == "/v1/sessions":
                 if self.command == "GET":
-                    sessions = [{k: v for k, v in s.items() if k != "messages"} for s in gateway.sessions()]
-                    return self.respond(200, {"sessions": sessions})
+                    return self.respond(200, {"sessions": gateway.session_summaries()})
                 if self.command == "POST":
                     return self.respond(201, gateway.create(body))
             inbox = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/inbox/([a-f0-9-]{36})", path)
