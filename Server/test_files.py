@@ -164,5 +164,79 @@ class FilesTests(unittest.TestCase):
         finally:
             server.shutdown(); server.server_close(); thread.join(3)
 
+    def test_project_snapshot_runs_at_most_two_sqlite_queries(self):
+        import zipfile
+        project = self.root/'nested-project'
+        expected = set()
+        for i in range(4):
+            sub = project/f'dir_{i}'/f'sub_{i}'
+            sub.mkdir(parents=True)
+            expected.add(f'dir_{i}/')
+            expected.add(f'dir_{i}/sub_{i}/')
+            for j in range(5):
+                f = sub/f'file_{j}.txt'
+                f.write_text(f'payload-{i}-{j}')
+                expected.add(f'dir_{i}/sub_{i}/file_{j}.txt')
+        profile = self.root/'profile-snap'; profile.mkdir()
+        self.g.profile_home = profile
+        sid = self.session['id']
+        s = self.g.get(sid); s['conversationID'] = str(uuid.uuid4()); self.g.save(s)
+        queries = []
+        self.g.db.set_trace_callback(queries.append)
+        try:
+            stream, _, _ = self.g.project_snapshot(sid, str(project))
+        finally:
+            self.g.db.set_trace_callback(None)
+        with stream, zipfile.ZipFile(stream) as archive:
+            self.assertEqual(set(archive.namelist()), expected)
+        self.assertLessEqual(len(queries), 2, f'Expected <= 2 SQLite queries, got {len(queries)}: {queries}')
+
+    def test_list_files_and_open_file_do_not_repeat_session_get(self):
+        sid = self.session['id']
+        profile = self.root/'profile-once'; profile.mkdir()
+        self.g.profile_home = profile
+        cid = str(uuid.uuid4())
+        s = self.g.get(sid); s['conversationID'] = cid; self.g.save(s)
+        brain = profile/'.gemini/antigravity-cli/brain'/cid; brain.mkdir(parents=True)
+        artifact = brain/'note.md'; artifact.write_text('ok')
+        self.g.upload(sid, 'sample.txt', 'text/plain', io.BytesIO(b'hi'), 2)
+        workfile = self.root/'work.txt'; workfile.write_text('hello')
+        calls = 0
+        original_get = self.g.get
+        def counted_get(session_id):
+            nonlocal calls
+            calls += 1
+            return original_get(session_id)
+        self.g.get = counted_get
+        try:
+            for scope in ('workspace', 'uploads', 'artifacts'):
+                calls = 0
+                self.g.list_files(sid, scope=scope)
+                self.assertEqual(calls, 1, f'list_files(scope={scope}) called get() {calls} times')
+            for target in (str(workfile), str(artifact)):
+                calls = 0
+                stream, _, _ = self.g.open_file(sid, target)
+                with stream: pass
+                self.assertEqual(calls, 1, f'open_file({target}) called get() {calls} times')
+        finally:
+            self.g.get = original_get
+
+    def test_session_indexes_used_by_query_planner_and_idempotent(self):
+        sid = self.session['id']
+        inbox_plan = ' '.join(str(r[-1]) for r in self.g.db.execute(
+            'EXPLAIN QUERY PLAN SELECT data FROM inbox WHERE session=? ORDER BY rowid', (sid,)
+        ).fetchall())
+        self.assertIn('idx_inbox_session', inbox_plan)
+        attachments_plan = ' '.join(str(r[-1]) for r in self.g.db.execute(
+            'EXPLAIN QUERY PLAN SELECT data FROM attachments WHERE session=?', (sid,)
+        ).fetchall())
+        self.assertIn('idx_attachments_session', attachments_plan)
+        # Re-opening Gateway on the same SQLite database is idempotent.
+        reopened = Gateway(self.root/'state', 'k'*48, str(self.root/'agy'), [self.root])
+        try:
+            self.assertEqual(reopened.get(sid)['id'], sid)
+        finally:
+            reopened.db.close()
+
 
 if __name__ == '__main__': unittest.main()
