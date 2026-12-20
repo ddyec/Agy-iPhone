@@ -51,7 +51,12 @@ private final class NativeMediaImageCache {
 
     private var key: String {
         if let svgMarkup { return "svg:\(svgMarkup.utf8.count):\(svgMarkup.hashValue)" }
-        if let url { return "url:" + url.absoluteString }
+        if let url {
+            if let api, let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: cwd) {
+                return NativeMediaPreviewCache.gatewayKey(sessionID: sessionID, path: path)
+            }
+            return NativeMediaPreviewCache.externalKey(url)
+        }
         if let base64Data { return "b64:\(base64Data.utf8.count):\(base64Data.prefix(32))" }
         return "data:\(data?.count ?? 0):\(data?.hashValue ?? 0)"
     }
@@ -156,54 +161,72 @@ private final class NativeMediaImageCache {
             if bytes == nil, let b64 = base64Data {
                 bytes = await Task.detached(priority: .userInitiated) { Data(base64Encoded: b64) }.value
             }
+            var diskCacheKey: String? = nil
+            var diskFetcher: (@Sendable () async throws -> Data)? = nil
+            var loadedFromDiskCache = false
             if let url, let api {
-                let file: URL
+                let canonicalKey: String
+                let fetcher: @Sendable () async throws -> Data
                 if let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: cwd) {
-                    file = try await api.download(path, sessionID: sessionID)
+                    let currentSessionID = sessionID
+                    canonicalKey = NativeMediaPreviewCache.gatewayKey(sessionID: currentSessionID, path: path)
+                    fetcher = { try await api.downloadPreviewData(path, sessionID: currentSessionID) }
                 } else {
-                    file = try await api.downloadExternal(url)
+                    canonicalKey = NativeMediaPreviewCache.externalKey(url)
+                    fetcher = { try await api.downloadExternalPreviewData(url) }
                 }
-                let values = try file.resourceValues(forKeys: [.fileSizeKey])
-                guard (values.fileSize ?? 0) <= 25 * 1024 * 1024 else { throw AttachmentImportError.tooLarge }
-                bytes = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
+                diskCacheKey = canonicalKey
+                diskFetcher = fetcher
+                let cachedResult = try await NativeMediaPreviewCache.shared.load(forKey: canonicalKey, fetch: fetcher)
+                bytes = cachedResult.data
+                loadedFromDiskCache = cachedResult.fromDiskCache
             }
             guard let bytes, bytes.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
 
-            if let rawText = String(data: bytes, encoding: .utf8), let extractedSVG = NativeMediaReferences.svg(rawText) {
-                resolvedSVG = extractedSVG
-                let raster = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                    guard let svg = NativeSVGDocument.parse(Data(extractedSVG.utf8)) else { return nil }
-                    let img = svg.rasterize(scale: 2)
-                    return (img.size.width > 0 && img.size.height > 0) ? img : nil
-                }.value
-                if let raster {
-                    NativeMediaImageCache.shared.set(raster, forKey: cacheKey)
-                }
-                image = raster
-                failed = false
-                return
+            var decoded = await decodePreview(bytes)
+            if decoded.image == nil, decoded.svg == nil, loadedFromDiskCache, let diskCacheKey, let diskFetcher {
+                await NativeMediaPreviewCache.shared.remove(forKey: diskCacheKey)
+                let refreshed = try await NativeMediaPreviewCache.shared.load(forKey: diskCacheKey, fetch: diskFetcher)
+                guard refreshed.data.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
+                decoded = await decodePreview(refreshed.data)
             }
 
-            let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                if let svg = NativeSVGDocument.parse(bytes) { return svg.rasterize(scale: 2) }
-                guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-                      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                          kCGImageSourceCreateThumbnailFromImageAlways: true,
-                          kCGImageSourceCreateThumbnailWithTransform: true,
-                          kCGImageSourceThumbnailMaxPixelSize: 2048
-                      ] as CFDictionary) else { return nil }
-                return UIImage(cgImage: cg)
-            }.value
             try Task.checkCancellation()
-            if let rendered {
+            if let extractedSVG = decoded.svg {
+                resolvedSVG = extractedSVG
+            }
+            if let rendered = decoded.image {
                 NativeMediaImageCache.shared.set(rendered, forKey: cacheKey)
             }
-            image = rendered
-            failed = rendered == nil
+            image = decoded.image
+            failed = decoded.image == nil && decoded.svg == nil
         } catch is CancellationError {
         } catch {
             failed = true
         }
+    }
+
+    private func decodePreview(_ bytes: Data) async -> (image: UIImage?, svg: String?) {
+        if let rawText = String(data: bytes, encoding: .utf8), let extractedSVG = NativeMediaReferences.svg(rawText) {
+            let raster = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let svg = NativeSVGDocument.parse(Data(extractedSVG.utf8)) else { return nil }
+                let img = svg.rasterize(scale: 2)
+                return (img.size.width > 0 && img.size.height > 0) ? img : nil
+            }.value
+            return (raster, extractedSVG)
+        }
+
+        let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if let svg = NativeSVGDocument.parse(bytes) { return svg.rasterize(scale: 2) }
+            guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceThumbnailMaxPixelSize: 2048
+                  ] as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+        return (rendered, nil)
     }
 }
 
