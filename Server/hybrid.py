@@ -14,7 +14,7 @@ class HybridError(ValueError): pass
 class HybridBroker:
     def __init__(self, gateway, timeout=1200, lease=90):
         self.gateway, self.timeout, self.lease = gateway, timeout, lease
-        self.lock = threading.RLock(); self.devices = {}; self.jobs = {}; self.contexts = {}
+        self.lock = threading.RLock(); self.cond = threading.Condition(self.lock); self.devices = {}; self.jobs = {}; self.contexts = {}
         self.directory = tempfile.TemporaryDirectory(prefix='agy-build-')
         self.path = str(Path(self.directory.name)/'tool.sock')
         broker = self
@@ -42,9 +42,13 @@ class HybridBroker:
             context=self.contexts.pop(token,None)
             if context:
                 context[2].unlink(missing_ok=True)
+                changed=False
                 for job in self.jobs.values():
                     if job['_token']==token and job['state'] in ('queued','running'):
                         job.update(state='cancelled',error='AI turn stopped; do not retry automatically')
+                        changed=True
+                if changed:
+                    self.cond.notify_all()
 
     def cancel(self, sid):
         with self.lock: tokens=[t for t,c in self.contexts.items() if c[0]==sid]
@@ -104,12 +108,17 @@ class HybridBroker:
                 self.jobs={k:j for k,j in self.jobs.items() if j['state'] in ('queued','running')}
             jid=str(uuid.uuid4()); job={'id':jid,'sessionID':sid,'deviceID':device,'command':command,'subdirectory':subdir,'artifacts':artifacts,'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease}
             self.jobs[jid]=job
-        while True:
-            with self.lock:
-                if job['state'] not in ('queued','running'):return {k:v for k,v in job.items() if not k.startswith('_')}
-                if time.time()>job['deadline'] or time.monotonic()>job['_lease']:
-                    job.update(state='failed',error='Mac disconnected or timed out; execution may have started. Not retried.');continue
-            time.sleep(.2)
+        with self.cond:
+            while True:
+                if job['state'] not in ('queued','running'):
+                    return {k:v for k,v in job.items() if not k.startswith('_')}
+                now_wall=time.time(); now_mono=time.monotonic()
+                if now_wall>job['deadline'] or now_mono>job['_lease']:
+                    job.update(state='failed',error='Mac disconnected or timed out; execution may have started. Not retried.')
+                    self.cond.notify_all()
+                    return {k:v for k,v in job.items() if not k.startswith('_')}
+                wait_for=min(job['deadline']-now_wall,job['_lease']-now_mono,0.25)
+                self.cond.wait(timeout=max(0.0,wait_for))
 
     def poll(self,device,body=None):
         with self.lock:
@@ -125,8 +134,12 @@ class HybridBroker:
                 if did==device:d['seen']=time.monotonic()
             for j in self.jobs.values():
                 if j['deviceID']==device and j['state']=='queued':
-                    if time.monotonic()>j['_lease'] or time.time()>j['deadline']:j.update(state='failed',error='Dispatch expired');continue
+                    if time.monotonic()>j['_lease'] or time.time()>j['deadline']:
+                        j.update(state='failed',error='Dispatch expired')
+                        self.cond.notify_all()
+                        continue
                     j.update(state='running',_nonce=secrets.token_urlsafe(24),_lease=time.monotonic()+self.lease)
+                    self.cond.notify_all()
                     return {'job':{k:v for k,v in j.items() if not k.startswith('_')},'lease':j['_nonce'],'accountProfile':self.gateway.account_profile}
         return {'job':None,'accountProfile':self.gateway.account_profile}
 
@@ -140,30 +153,46 @@ class HybridBroker:
         with self.lock:
             j=self.jobs.get(jid)
             if not j or j['state']!='running' or not secrets.compare_digest(str(body.get('lease','')),j.get('_nonce','')):raise HybridError('Build lease expired; stop local process')
-            if time.monotonic()>j['_lease'] or time.time()>j['deadline']:j.update(state='failed',error='Build lease expired');raise HybridError('Build lease expired; stop local process')
+            if time.monotonic()>j['_lease'] or time.time()>j['deadline']:
+                j.update(state='failed',error='Build lease expired')
+                self.cond.notify_all()
+                raise HybridError('Build lease expired; stop local process')
             j['_lease']=time.monotonic()+self.lease
-            if body.get('complete'):
-                result=body.get('result',{})
-                if not isinstance(result,dict) or len(json.dumps(result).encode())>180000:raise HybridError('Invalid build result')
-                attachments=result.get('attachments',[])
-                if not isinstance(attachments,list) or len(attachments)>8:raise HybridError('Invalid artifacts')
-                for a in attachments:self.gateway.attachment(j['sessionID'],a)
-                j.update(state='completed',result=result)
-                if attachments and j.get('artifacts'):
+            if not body.get('complete'):
+                return {'active':True,'accountProfile':self.gateway.account_profile}
+            result=body.get('result',{})
+            if not isinstance(result,dict) or len(json.dumps(result).encode())>180000:raise HybridError('Invalid build result')
+            attachments=result.get('attachments',[])
+            if not isinstance(attachments,list) or len(attachments)>8:raise HybridError('Invalid artifacts')
+            sid=j['sessionID']; nonce=j.get('_nonce',''); has_artifacts=bool(j.get('artifacts'))
+        resolved_attachments=[self.gateway.attachment(sid,a) for a in attachments]
+        with self.lock:
+            j=self.jobs.get(jid)
+            if not j or j['state']!='running' or not secrets.compare_digest(nonce,j.get('_nonce','')):raise HybridError('Build lease expired; stop local process')
+            if time.monotonic()>j['_lease'] or time.time()>j['deadline']:
+                j.update(state='failed',error='Build lease expired')
+                self.cond.notify_all()
+                raise HybridError('Build lease expired; stop local process')
+            j.update(state='completed',result=result)
+        try:
+            if resolved_attachments and has_artifacts:
+                infos=[self.gateway.attachment_info(a) for a in resolved_attachments]
+                user_artifacts=[
+                    info for info in infos
+                    if not info.get('name','').lower().endswith(('.log','.txt'))
+                    and not info.get('name','').startswith('build-')
+                ]
+                if user_artifacts:
                     with self.gateway.lock:
-                        session=self.gateway.get(j['sessionID'])
+                        session=self.gateway.get(sid)
                         if session.get('messages') and session['messages'][-1]['role']=='assistant':
                             message=session['messages'][-1]
-                            infos=[self.gateway.attachment_info(self.gateway.attachment(j['sessionID'],a)) for a in attachments]
-                            user_artifacts=[
-                                info for info in infos
-                                if not info.get('name','').lower().endswith(('.log','.txt'))
-                                and not info.get('name','').startswith('build-')
-                            ]
-                            if user_artifacts:
-                                message.setdefault('attachments',[]).extend(user_artifacts)
-                                self.gateway.save(session)
-            return {'active':True,'accountProfile':self.gateway.account_profile}
+                            message.setdefault('attachments',[]).extend(user_artifacts)
+                            self.gateway.save(session)
+        finally:
+            with self.lock:
+                self.cond.notify_all()
+        return {'active':True,'accountProfile':self.gateway.account_profile}
 
     def close(self):
         with self.lock: tokens=list(self.contexts)

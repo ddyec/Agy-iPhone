@@ -64,12 +64,14 @@ class Gateway:
         self.default_model = default_model
         self.print_timeout = (os.environ.get("AGY_PRINT_TIMEOUT") or "").strip() or "0"
         self.lock = threading.RLock()
+        self.revision_cond = threading.Condition(self.lock)
         self.processes = {}
         self.active = set()
         self.stopping = set()
         self.db = sqlite3.connect(self.directory / "gateway.sqlite", check_same_thread=False)
         os.chmod(self.directory / "gateway.sqlite", 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, digest TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)")
@@ -79,6 +81,14 @@ class Gateway:
         self.limits_cache = None
         self.transcript_state = {}
         self.turn_context = {}
+        self._session_meta = {}
+        self._session_revisions = {}
+        self._title_cache_lock = threading.Lock()
+        self._meta_cache_sig = None
+        self._meta_titles = {}
+        self._summary_db_sig = None
+        self._summary_db_titles = {}
+        self._resolved_titles = {}
         self.review = None
         self.review_directory = None
         self.hybrid = HybridBroker(self)
@@ -101,8 +111,12 @@ class Gateway:
     def save(self, session):
         with self.lock:
             session["revision"] = session.get("revision", 0) + 1
-            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session["id"], json.dumps(session, ensure_ascii=False)))
+            sid = session["id"]
+            self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
+            self._session_revisions[sid] = session["revision"]
+            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (sid, json.dumps(session, ensure_ascii=False)))
             self.db.commit()
+            self.revision_cond.notify_all()
 
     def get(self, sid):
         with self.lock:
@@ -119,6 +133,8 @@ class Gateway:
             value.setdefault("sandbox", False)
             value.setdefault("agent", "")
             value["inbox"] = self.followups.snapshot(sid)
+            self._session_meta[sid] = (value.get("conversationID") or "", bool(value.get("customName")))
+            self._session_revisions[sid] = value.get("revision", 0)
             return value
 
     def sessions(self):
@@ -573,19 +589,23 @@ class Gateway:
         digest = hashlib.sha256((prompt + (json.dumps(attachment_ids) if attachment_ids else "")).encode()).hexdigest()
         if file_references:
             digest = hashlib.sha256((digest + json.dumps(file_references, ensure_ascii=False)).encode()).hexdigest()
-        with self.lock:
-            prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
-            if prior:
-                if prior != (sid, digest):
-                    raise Failure(409, "请求编号已用于另一条消息")
-                return self.get(sid)
-            s = self.get(sid)
-            if s["running"] or sid in self.active:
-                raise Failure(409, "任务仍在运行")
-            self.workspace(s["cwd"])
-            attached = [self.attachment(sid, aid) for aid in attachment_ids]
-            if sum(a["size"] for a in attached) > MAX_TOTAL:
-                raise Failure(413, "附件合计不能超过 50 MB")
+        for _ in range(2):
+            with self.lock:
+                prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
+                if prior:
+                    if prior != (sid, digest):
+                        raise Failure(409, "请求编号已用于另一条消息")
+                    return self.get(sid)
+                s = self.get(sid)
+                if s["running"] or sid in self.active or any(v["status"] == "dispatching" and v["id"] != rid for v in self.followups.items(sid)):
+                    raise Failure(409, "任务仍在运行")
+                cwd = s["cwd"]
+                cid = s.get("conversationID") or ""
+                custom_name = bool(s.get("customName"))
+                attached = [self.attachment(sid, aid) for aid in attachment_ids]
+                if sum(a["size"] for a in attached) > MAX_TOTAL:
+                    raise Failure(413, "附件合计不能超过 50 MB")
+            self.workspace(cwd)
             referenced = []
             for path in file_references:
                 is_directory = False
@@ -597,22 +617,35 @@ class Gateway:
                     with stream: pass
                 referenced.append({"id": path, "name": name, "path": path, "size": size,
                                    "mime": "inode/directory" if is_directory else mimetypes.guess_type(name)[0] or "application/octet-stream"})
+            title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
             references = "\n".join(json.dumps({"name": a["name"], "path": a["path"], "type": "directory" if a["mime"] == "inode/directory" else "file"}, ensure_ascii=False) for a in attached + referenced)
             cli_prompt = prompt
             if attached or referenced:
                 cli_prompt = (prompt or "请查看这些引用的文件或文件夹。") + "\n\nReferenced files and directories (full paths identify the selected context; use reading tools as needed; directory references refer to the whole folder, not a preloaded archive):\n" + references
-            s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
-            s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
-            if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
-                s["name"] = self._derive_fallback_title(prompt, attached + referenced)
-            self.sync_conversation_title(s)
-            s["running"], s["error"], s["modified"] = True, "", time.time()
-            # One transaction admits both the user message and its deduplication key.
-            self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
-            self.save(s)
-            self.active.add(sid)
-            threading.Thread(target=self.run, args=(sid, cli_prompt), daemon=True).start()
-            return s
+            with self.lock:
+                prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
+                if prior:
+                    if prior != (sid, digest):
+                        raise Failure(409, "请求编号已用于另一条消息")
+                    return self.get(sid)
+                s = self.get(sid)
+                if s["running"] or sid in self.active or any(v["status"] == "dispatching" and v["id"] != rid for v in self.followups.items(sid)):
+                    raise Failure(409, "任务仍在运行")
+                if s["cwd"] != cwd:
+                    continue
+                s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
+                s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
+                if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
+                    s["name"] = self._derive_fallback_title(prompt, attached + referenced)
+                self._apply_conversation_title(s, title)
+                s["running"], s["error"], s["modified"] = True, "", time.time()
+                # One transaction admits both the user message and its deduplication key.
+                self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
+                self.save(s)
+                self.active.add(sid)
+                threading.Thread(target=self.run, args=(sid, cli_prompt), daemon=True).start()
+                return s
+        raise Failure(409, "会话工作目录已变更，请重试")
 
     @staticmethod
     def _derive_fallback_title(prompt, refs=None):
@@ -627,27 +660,36 @@ class Gateway:
             return (refs[0].get("name") or "新会话")[:28]
         return "新会话"
 
-    def sync_transcript(self, s):
-        if not self.profile_home or not s.get("conversationID") or not s.get("messages"):
-            return False
-        m = s["messages"][-1]
-        if m.get("role") != "assistant":
-            return False
+    def _transcript_sig(self, cid):
+        if not self.profile_home or not cid:
+            return None, None
         try:
-            uuid.UUID(s["conversationID"])
-            transcript = self.profile_home / ".gemini/antigravity-cli/brain" / s["conversationID"] / ".system_generated/logs/transcript.jsonl"
+            uuid.UUID(cid)
+            transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
             stat = transcript.stat()
             full_path = transcript.with_name("transcript_full.jsonl")
             full_size = full_path.stat().st_size if full_path.is_file() and not full_path.is_symlink() else 0
         except (ValueError, TypeError, AttributeError, OSError):
+            return None, None
+        return transcript, (stat.st_mtime_ns, stat.st_size, full_size)
+
+    def has_transcript_update(self, sid, cid):
+        _, sig = self._transcript_sig(cid)
+        if sig is None:
             return False
-        sig = (stat.st_mtime_ns, stat.st_size, full_size)
-        if self.transcript_state.get(s["id"]) == sig:
-            return False
-        self.transcript_state[s["id"]] = sig
+        with self.lock:
+            return self.transcript_state.get(sid) != sig
+
+    def _prepare_transcript_sync(self, sid, cid):
+        transcript, sig = self._transcript_sig(cid)
+        if sig is None:
+            return None
+        with self.lock:
+            if self.transcript_state.get(sid) == sig:
+                return None
         objects = self._read_transcript_objects(transcript)
         if not objects:
-            return False
+            return (sig, [], {}, {})
         turn_steps = []
         turn_tool_outputs = {}
         turn_tool_args = {}
@@ -668,6 +710,18 @@ class Gateway:
                 c = obj.get("content") or ""
                 if c:
                     turn_tool_outputs[obj.get("step_index", 0)] = c
+        return (sig, turn_steps, turn_tool_outputs, turn_tool_args)
+
+    def _apply_transcript_sync(self, s, prepared):
+        if prepared is None or not s.get("messages"):
+            return False
+        m = s["messages"][-1]
+        if m.get("role") != "assistant":
+            return False
+        sig, turn_steps, turn_tool_outputs, turn_tool_args = prepared
+        if self.transcript_state.get(s["id"]) == sig:
+            return False
+        self.transcript_state[s["id"]] = sig
         if not turn_steps and not turn_tool_outputs and not turn_tool_args:
             return False
         parts = m.setdefault("steps", [])
@@ -723,32 +777,104 @@ class Gateway:
             parts.sort(key=lambda v: v.get("index", 0))
         return changed
 
-    def sync_conversation_title(self, s):
-        if not self.profile_home or not s.get("conversationID") or s.get("customName"):
+    def sync_transcript(self, s):
+        if not self.profile_home or not s.get("conversationID") or not s.get("messages"):
             return False
-        cid = s["conversationID"]
+        if s["messages"][-1].get("role") != "assistant":
+            return False
+        prepared = self._prepare_transcript_sync(s["id"], s["conversationID"])
+        if prepared is None:
+            return False
+        return self._apply_transcript_sync(s, prepared)
+
+    @staticmethod
+    def _file_stat_sig(path):
+        try:
+            if not path.is_file():
+                return None
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _resolve_conversation_title(self, cid):
+        if not self.profile_home or not cid:
+            return ""
         try:
             uuid.UUID(cid)
         except (ValueError, TypeError, AttributeError):
-            return False
-        title = ""
-        try:
-            meta_file = self.profile_home / ".gemini/antigravity-cli/cache/conversation_metadata.json"
-            if meta_file.is_file():
-                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
-                title = (meta.get("conversations", {}).get(cid, {}).get("summary", {}).get("Title") or "").strip()
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-        if not title:
+            return ""
+        meta_file = self.profile_home / ".gemini/antigravity-cli/cache/conversation_metadata.json"
+        meta_sig = self._file_stat_sig(meta_file)
+        need_meta_parse = False
+        with self._title_cache_lock:
+            if meta_sig != self._meta_cache_sig:
+                need_meta_parse = meta_sig is not None
+                if meta_sig is None:
+                    self._meta_cache_sig = None
+                    self._meta_titles = {}
+            elif cid in self._meta_titles and self._meta_titles[cid]:
+                title = self._meta_titles[cid]
+                self._resolved_titles[cid] = title
+                return title
+        if need_meta_parse:
+            parsed_titles = {}
             try:
-                db_path = self.profile_home / ".gemini/antigravity-cli/conversation_summaries.db"
-                if db_path.is_file():
-                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
-                        row = cdb.execute("SELECT title FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
-                        if row and row[0]:
-                            title = str(row[0]).strip()
-            except (sqlite3.Error, OSError):
-                pass
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                for conv_id, raw in (meta.get("conversations") or {}).items():
+                    if isinstance(raw, dict):
+                        t = ((raw.get("summary") or {}).get("Title") or "").strip()
+                        if t:
+                            parsed_titles[conv_id] = t
+            except (OSError, ValueError, TypeError, AttributeError):
+                parsed_titles = None
+            with self._title_cache_lock:
+                if parsed_titles is not None:
+                    self._meta_cache_sig = meta_sig
+                    self._meta_titles = parsed_titles
+                    for conv_id, t in parsed_titles.items():
+                        self._resolved_titles[conv_id] = t
+                title = self._meta_titles.get(cid, "")
+                if title:
+                    return title
+        with self._title_cache_lock:
+            cached = self._resolved_titles.get(cid, "")
+            if cached:
+                return cached
+        db_path = self.profile_home / ".gemini/antigravity-cli/conversation_summaries.db"
+        db_main_sig = self._file_stat_sig(db_path)
+        db_wal_sig = self._file_stat_sig(db_path.with_name(db_path.name + "-wal")) if db_main_sig is not None else None
+        db_sig = (db_main_sig, db_wal_sig) if db_main_sig is not None else None
+        with self._title_cache_lock:
+            if db_sig is None:
+                self._summary_db_sig = None
+                self._summary_db_titles = {}
+                return ""
+            if db_sig == self._summary_db_sig and cid in self._summary_db_titles:
+                return self._summary_db_titles[cid]
+        title = ""
+        queried = False
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                row = cdb.execute("SELECT title FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+                queried = True
+                if row and row[0]:
+                    title = str(row[0]).strip()
+        except (sqlite3.Error, OSError):
+            pass
+        if queried:
+            with self._title_cache_lock:
+                if db_sig != self._summary_db_sig:
+                    self._summary_db_sig = db_sig
+                    self._summary_db_titles = {}
+                self._summary_db_titles[cid] = title
+                if title:
+                    self._resolved_titles[cid] = title
+        return title
+
+    def _apply_conversation_title(self, s, title):
+        if not self.profile_home or not s.get("conversationID") or s.get("customName"):
+            return False
         if title and s.get("name") != title[:120]:
             s["name"] = title[:120]
             return True
@@ -761,28 +887,59 @@ class Gateway:
                     return True
         return False
 
+    def sync_conversation_title(self, s):
+        if not self.profile_home or not s.get("conversationID") or s.get("customName"):
+            return False
+        title = self._resolve_conversation_title(s["conversationID"])
+        return self._apply_conversation_title(s, title)
+
     def refresh_live_transcript(self, sid):
         with self.lock:
             s = self.get(sid)
+            if not s.get("running"):
+                return s
+            cid = s.get("conversationID") or ""
+            custom_name = bool(s.get("customName"))
+            current_name = s.get("name") or ""
+            has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+        prepared = self._prepare_transcript_sync(sid, cid) if (cid and has_assistant) else None
+        title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
+        needs_fallback = (not custom_name and current_name in ("", "新会话"))
+        if prepared is None and not title and not needs_fallback:
+            return s
+        with self.lock:
+            s = self.get(sid)
             if s.get("running"):
-                t_changed = self.sync_transcript(s)
-                c_changed = self.sync_conversation_title(s)
+                t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
+                c_changed = self._apply_conversation_title(s, title)
                 if t_changed or c_changed:
                     self.save(s)
             return s
 
     def ingest(self, sid, event):
+        kind = event.get("event")
+        raw_cid = event.get("conversation_id") or event.get("result", {}).get("conversation_id")
+        valid_event_cid = ""
+        if raw_cid:
+            try:
+                uuid.UUID(raw_cid)
+                valid_event_cid = raw_cid
+            except (ValueError, TypeError):
+                pass
+        with self.lock:
+            meta = self._session_meta.get(sid)
+            if meta is None:
+                s0 = self.get(sid)
+                meta = (s0.get("conversationID") or "", bool(s0.get("customName")))
+        effective_cid = valid_event_cid or meta[0]
+        custom_name = meta[1]
+        prepared = self._prepare_transcript_sync(sid, effective_cid) if effective_cid else None
+        title = self._resolve_conversation_title(effective_cid) if (effective_cid and not custom_name) else ""
         with self.lock:
             s = self.get(sid)
             m = s["messages"][-1]
-            kind = event.get("event")
-            cid = event.get("conversation_id") or event.get("result", {}).get("conversation_id")
-            if cid:
-                try:
-                    uuid.UUID(cid)
-                    s["conversationID"] = cid
-                except (ValueError, TypeError):
-                    pass
+            if valid_event_cid:
+                s["conversationID"] = valid_event_cid
             if kind == "step_update":
                 step = event.get("step_update", {})
                 if step.get("step_type") == "agent_response":
@@ -820,8 +977,9 @@ class Gateway:
                     }
                     tools = [t for t in m.setdefault("tools", []) if t["id"] != tool["id"]]
                     m["tools"] = tools + [tool]
-            self.sync_transcript(s)
-            self.sync_conversation_title(s)
+            if prepared is not None:
+                self._apply_transcript_sync(s, prepared)
+            self._apply_conversation_title(s, title)
             if kind == "result":
                 result = event.get("result", {})
                 resp = result.get("response") or ""
@@ -899,9 +1057,17 @@ class Gateway:
             with self.lock:
                 if sid in self.stopping:
                     raise Failure(409, "任务已停止")
-                process = subprocess.Popen(args, cwd=s["cwd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                           stderr=subprocess.DEVNULL, start_new_session=True, env=env)
-                self.processes[sid] = process
+            process = subprocess.Popen(args, cwd=s["cwd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+            stopped_during_startup = False
+            with self.lock:
+                if sid in self.stopping:
+                    stopped_during_startup = True
+                else:
+                    self.processes[sid] = process
+            if stopped_during_startup:
+                self.terminate(process)
+                raise Failure(409, "任务已停止")
             process.stdin.write((json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode())
             process.stdin.close()
             while True:
@@ -932,9 +1098,18 @@ class Gateway:
                 if not process.stdin.closed:
                     process.stdin.close()
             with self.lock:
+                meta = self._session_meta.get(sid)
+                if meta is None:
+                    s0 = self.get(sid)
+                    meta = (s0.get("conversationID") or "", bool(s0.get("customName")))
+            final_cid, final_custom_name = meta
+            prepared = self._prepare_transcript_sync(sid, final_cid) if final_cid else None
+            title = self._resolve_conversation_title(final_cid) if (final_cid and not final_custom_name) else ""
+            with self.lock:
                 s = self.get(sid)
-                self.sync_transcript(s)
-                self.sync_conversation_title(s)
+                if prepared is not None:
+                    self._apply_transcript_sync(s, prepared)
+                self._apply_conversation_title(s, title)
                 s["running"] = False
                 s["approvals"] = []
                 s["modified"] = time.time()
@@ -946,7 +1121,8 @@ class Gateway:
                 self.processes.pop(sid, None)
                 self.active.discard(sid)
                 self.stopping.discard(sid)
-                self.followups.finished(sid, not bool(s.get("error")))
+                successful = not bool(s.get("error"))
+            self.followups.finished(sid, successful)
 
     @staticmethod
     def terminate(process):
@@ -1196,6 +1372,10 @@ class Gateway:
             self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
             self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
             self.db.commit()
+            self._session_meta.pop(sid, None)
+            self._session_revisions.pop(sid, None)
+            self.transcript_state.pop(sid, None)
+            self.revision_cond.notify_all()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1390,8 +1570,32 @@ class Handler(BaseHTTPRequestHandler):
                 previous = s["revision"]
             if not s["running"]:
                 break
-            time.sleep(0.3)
-            s = gateway.refresh_live_transcript(sid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_until = min(deadline, time.monotonic() + 1.0)
+            with gateway.revision_cond:
+                while True:
+                    current_rev = gateway._session_revisions.get(sid)
+                    if current_rev is None or current_rev != previous:
+                        break
+                    left = wait_until - time.monotonic()
+                    if left <= 0:
+                        break
+                    gateway.revision_cond.wait(timeout=left)
+                new_rev = gateway._session_revisions.get(sid)
+            if new_rev is None:
+                break
+            if new_rev != previous:
+                try:
+                    s = gateway.get(sid)
+                except Failure:
+                    break
+            elif gateway.has_transcript_update(sid, s.get("conversationID") or ""):
+                try:
+                    s = gateway.refresh_live_transcript(sid)
+                except Failure:
+                    break
 
     do_GET = do_POST = do_PATCH = do_DELETE = route
 
