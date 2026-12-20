@@ -798,57 +798,221 @@ class Gateway:
             return (refs[0].get("name") or "新会话")[:28]
         return "新会话"
 
-    def _transcript_sig(self, cid):
+    @staticmethod
+    def _read_jsonl_incremental(path, offset, max_bytes):
+        with path.open("rb") as f:
+            fstat = os.fstat(f.fileno())
+            if fstat.st_size > max_bytes or offset >= fstat.st_size:
+                return [], offset
+            f.seek(offset)
+            data = f.read(max_bytes - offset + 1)
+        if offset + len(data) > max_bytes:
+            return [], offset
+        last_nl = data.rfind(b"\n")
+        if last_nl == -1:
+            return [], offset
+        complete = data[:last_nl + 1]
+        new_offset = offset + last_nl + 1
+        objects = []
+        for raw_line in complete.splitlines():
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                objects.append(obj)
+        return objects, new_offset
+
+    @staticmethod
+    def _apply_transcript_record(cursor, obj):
+        t = obj.get("type")
+        if t == "PLANNER_RESPONSE":
+            idx = obj.get("step_index", 0)
+            cursor["turn_steps"][idx] = obj
+            for offset, tc in enumerate(obj.get("tool_calls") or []):
+                if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+                    cursor["turn_tool_args"][idx + 1 + offset] = (tc.get("name") or "", tc["args"])
+        elif t == "GENERIC":
+            c = obj.get("content") or ""
+            if c:
+                cursor["turn_tool_outputs"][obj.get("step_index", 0)] = c
+
+    def _transcript_stat(self, cid):
         if not self.profile_home or not cid:
             return None, None
         try:
             uuid.UUID(cid)
             transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
+            if transcript.is_symlink() or not transcript.is_file():
+                return None, None
             stat = transcript.stat()
-            full_path = transcript.with_name("transcript_full.jsonl")
-            full_size = full_path.stat().st_size if full_path.is_file() and not full_path.is_symlink() else 0
+            if stat.st_size > 16 * 1024 * 1024:
+                return None, None
         except (ValueError, TypeError, AttributeError, OSError):
             return None, None
-        return transcript, (stat.st_mtime_ns, stat.st_size, full_size)
+        return transcript, stat
 
     def has_transcript_update(self, sid, cid):
-        _, sig = self._transcript_sig(cid)
-        if sig is None:
+        transcript, stat = self._transcript_stat(cid)
+        if stat is None:
             return False
         with self.lock:
-            return self.transcript_state.get(sid) != sig
+            cursor = self.transcript_state.get(sid)
+            if (
+                cursor is None
+                or cursor["conversation_id"] != cid
+                or cursor["dev"] != stat.st_dev
+                or cursor["ino"] != stat.st_ino
+                or stat.st_size < cursor["offset"]
+                or stat.st_size != cursor["size"]
+                or stat.st_mtime_ns != cursor["mtime_ns"]
+            ):
+                return True
+            if not cursor["pending_truncated"]:
+                return False
+            full_dev = cursor["full_dev"]
+            full_ino = cursor["full_ino"]
+            full_offset = cursor["full_offset"]
+            full_size = cursor["full_size"]
+        full_path = transcript.with_name("transcript_full.jsonl")
+        try:
+            if not full_path.is_symlink() and full_path.is_file():
+                full_stat = full_path.stat()
+                if full_stat.st_size <= 64 * 1024 * 1024:
+                    return (
+                        full_dev != full_stat.st_dev
+                        or full_ino != full_stat.st_ino
+                        or full_stat.st_size < full_offset
+                        or full_stat.st_size != full_size
+                    )
+        except OSError:
+            pass
+        return False
 
     def _prepare_transcript_sync(self, sid, cid):
-        transcript, sig = self._transcript_sig(cid)
-        if sig is None:
+        transcript, stat = self._transcript_stat(cid)
+        if stat is None:
             return None
         with self.lock:
-            if self.transcript_state.get(sid) == sig:
+            base_cursor = self.transcript_state.get(sid)
+            needs_reset = (
+                base_cursor is None
+                or base_cursor["conversation_id"] != cid
+                or base_cursor["dev"] != stat.st_dev
+                or base_cursor["ino"] != stat.st_ino
+                or stat.st_size < base_cursor["offset"]
+            )
+            if needs_reset:
+                cursor = {
+                    "conversation_id": cid,
+                    "dev": stat.st_dev,
+                    "ino": stat.st_ino,
+                    "offset": 0,
+                    "size": 0,
+                    "mtime_ns": 0,
+                    "full_dev": None,
+                    "full_ino": None,
+                    "full_offset": 0,
+                    "full_size": 0,
+                    "turn_start_step": None,
+                    "turn_steps": {},
+                    "turn_tool_outputs": {},
+                    "turn_tool_args": {},
+                    "pending_truncated": {},
+                    "early_full": {},
+                }
+                transcript_changed = True
+            else:
+                transcript_changed = (
+                    stat.st_size != base_cursor["size"]
+                    or stat.st_mtime_ns != base_cursor["mtime_ns"]
+                )
+                if not transcript_changed and not base_cursor["pending_truncated"]:
+                    return None
+                cursor = {
+                    **base_cursor,
+                    "turn_steps": dict(base_cursor["turn_steps"]),
+                    "turn_tool_outputs": dict(base_cursor["turn_tool_outputs"]),
+                    "turn_tool_args": dict(base_cursor["turn_tool_args"]),
+                    "pending_truncated": dict(base_cursor["pending_truncated"]),
+                    "early_full": dict(base_cursor["early_full"]),
+                }
+
+        transcript_updated = False
+        if transcript_changed:
+            try:
+                objects, new_offset = self._read_jsonl_incremental(transcript, cursor["offset"], 16 * 1024 * 1024)
+            except OSError:
                 return None
-        objects = self._read_transcript_objects(transcript)
-        if not objects:
-            return (sig, [], {}, {})
-        turn_steps = []
-        turn_tool_outputs = {}
-        turn_tool_args = {}
-        for obj in objects:
-            t = obj.get("type")
-            if t == "USER_INPUT":
-                if obj.get("source") in (None, "", "USER_EXPLICIT"):
-                    turn_steps = []
-                    turn_tool_outputs = {}
-                    turn_tool_args = {}
-            elif t == "PLANNER_RESPONSE":
-                turn_steps.append(obj)
-                base_idx = obj.get("step_index", 0)
-                for offset, tc in enumerate(obj.get("tool_calls") or []):
-                    if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
-                        turn_tool_args[base_idx + 1 + offset] = (tc.get("name") or "", tc["args"])
-            elif t == "GENERIC":
-                c = obj.get("content") or ""
-                if c:
-                    turn_tool_outputs[obj.get("step_index", 0)] = c
-        return (sig, turn_steps, turn_tool_outputs, turn_tool_args)
+            cursor["offset"] = new_offset
+            cursor["size"] = stat.st_size
+            cursor["mtime_ns"] = stat.st_mtime_ns
+            for obj in objects:
+                t = obj.get("type")
+                if t == "USER_INPUT":
+                    if obj.get("source") in (None, "", "USER_EXPLICIT"):
+                        cursor["turn_start_step"] = obj.get("step_index", 0)
+                        cursor["turn_steps"].clear()
+                        cursor["turn_tool_outputs"].clear()
+                        cursor["turn_tool_args"].clear()
+                        cursor["pending_truncated"].clear()
+                        cursor["early_full"].clear()
+                elif t in ("PLANNER_RESPONSE", "GENERIC"):
+                    key = (obj.get("step_index"), t)
+                    if obj.get("truncated_fields"):
+                        early_obj = cursor["early_full"].pop(key, None)
+                        if early_obj is not None:
+                            obj = early_obj
+                        else:
+                            cursor["pending_truncated"][key] = True
+                    else:
+                        cursor["pending_truncated"].pop(key, None)
+                    self._apply_transcript_record(cursor, obj)
+                    transcript_updated = True
+
+        full_updated = False
+        if cursor["pending_truncated"]:
+            full_path = transcript.with_name("transcript_full.jsonl")
+            try:
+                if not full_path.is_symlink() and full_path.is_file():
+                    full_stat = full_path.stat()
+                    if full_stat.st_size <= 64 * 1024 * 1024:
+                        full_reset = (
+                            cursor["full_dev"] != full_stat.st_dev
+                            or cursor["full_ino"] != full_stat.st_ino
+                            or full_stat.st_size < cursor["full_offset"]
+                        )
+                        if full_reset:
+                            cursor["full_dev"] = full_stat.st_dev
+                            cursor["full_ino"] = full_stat.st_ino
+                            cursor["full_offset"] = 0
+                            cursor["full_size"] = 0
+                        if full_reset or full_stat.st_size != cursor["full_size"]:
+                            full_objects, new_full_offset = self._read_jsonl_incremental(
+                                full_path, cursor["full_offset"], 64 * 1024 * 1024
+                            )
+                            cursor["full_offset"] = new_full_offset
+                            cursor["full_size"] = full_stat.st_size
+                            turn_start = cursor["turn_start_step"]
+                            for full_obj in full_objects:
+                                key = (full_obj.get("step_index"), full_obj.get("type"))
+                                if key in cursor["pending_truncated"]:
+                                    cursor["pending_truncated"].pop(key, None)
+                                    self._apply_transcript_record(cursor, full_obj)
+                                    full_updated = True
+                                elif turn_start is None or (
+                                    isinstance(full_obj.get("step_index"), int)
+                                    and full_obj.get("step_index") >= turn_start
+                                ):
+                                    if full_obj.get("type") in ("PLANNER_RESPONSE", "GENERIC"):
+                                        cursor["early_full"][key] = full_obj
+            except OSError:
+                pass
+
+        return (base_cursor, cursor, needs_reset, transcript_updated or full_updated)
 
     def _apply_transcript_sync(self, s, prepared):
         if prepared is None or not s.get("messages"):
@@ -856,26 +1020,46 @@ class Gateway:
         m = s["messages"][-1]
         if m.get("role") != "assistant":
             return False
-        sig, turn_steps, turn_tool_outputs, turn_tool_args = prepared
-        if self.transcript_state.get(s["id"]) == sig:
+        base_cursor, cursor, needs_reset, updated = prepared
+        sid = s["id"]
+        current = self.transcript_state.get(sid)
+        if current is not base_cursor and not needs_reset and current is not None:
+            if (
+                current["conversation_id"] == cursor["conversation_id"]
+                and current["dev"] == cursor["dev"]
+                and current["ino"] == cursor["ino"]
+                and current["offset"] >= cursor["offset"]
+                and current["full_offset"] >= cursor["full_offset"]
+            ):
+                return False
+        self.transcript_state[sid] = cursor
+        if not updated:
             return False
-        self.transcript_state[s["id"]] = sig
+        turn_steps = cursor["turn_steps"]
+        turn_tool_outputs = cursor["turn_tool_outputs"]
+        turn_tool_args = cursor["turn_tool_args"]
         if not turn_steps and not turn_tool_outputs and not turn_tool_args:
             return False
         parts = m.setdefault("steps", [])
+        steps_by_index = {}
+        for v in parts:
+            v_idx = v.get("index")
+            if v_idx not in steps_by_index:
+                steps_by_index[v_idx] = v
         changed = False
-        for obj in turn_steps:
+        for obj in turn_steps.values():
             idx = obj.get("step_index", 0)
             thinking = (obj.get("thinking") or "").strip()
             content = obj.get("content") or ""
             if not thinking and not content:
                 continue
-            item = next((v for v in parts if v.get("index") == idx), None)
+            item = steps_by_index.get(idx)
             if item is None:
                 item = {"index": idx, "text": content}
                 if thinking:
                     item["thinking"] = thinking
                 parts.append(item)
+                steps_by_index[idx] = item
                 changed = True
             else:
                 if thinking and item.get("thinking") != thinking:
@@ -923,7 +1107,8 @@ class Gateway:
         prepared = self._prepare_transcript_sync(s["id"], s["conversationID"])
         if prepared is None:
             return False
-        return self._apply_transcript_sync(s, prepared)
+        with self.lock:
+            return self._apply_transcript_sync(s, prepared)
 
     @staticmethod
     def _file_stat_sig(path):

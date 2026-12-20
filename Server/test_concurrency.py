@@ -143,7 +143,7 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
         observations = {}
         orig_workspace = self.g.workspace
         orig_open_file = self.g.open_file
-        orig_read_transcript = self.g._read_transcript_objects
+        orig_read_transcript = self.g._read_jsonl_incremental
         orig_popen = subprocess.Popen
         orig_sqlite_connect = sqlite3.connect
 
@@ -170,7 +170,7 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
 
         with mock.patch.object(self.g, "workspace", side_effect=checked_workspace), \
              mock.patch.object(self.g, "open_file", side_effect=checked_open_file), \
-             mock.patch.object(self.g, "_read_transcript_objects", side_effect=checked_read_transcript), \
+             mock.patch.object(self.g, "_read_jsonl_incremental", side_effect=checked_read_transcript), \
              mock.patch("gateway.subprocess.Popen", side_effect=checked_popen), \
              mock.patch("gateway.sqlite3.connect", side_effect=checked_connect):
             self.g.submit(sid, {"text": "go", "requestID": str(uuid.uuid4()), "references": [str(ref_file)]})
