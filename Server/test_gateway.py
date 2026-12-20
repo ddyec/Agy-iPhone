@@ -214,6 +214,200 @@ class GatewayTests(unittest.TestCase):
             server.server_close()
             thread.join(2)
 
+    def test_coalesced_checkpoints_and_immediate_durable_flushes(self):
+        s = self.g.create({})
+        sid = s["id"]
+        self.g.checkpoint_interval = 60.0
+        self.g.review = type("ReviewStub", (), {"cancel": lambda self, _sid: None})()
+        s["approvalMode"] = "turbo"
+        self.g.save(s)
+
+        # Prevent background subprocess from finishing immediately so we can drive events deterministically.
+        release = threading.Event()
+        original_run = self.g.run
+        def controlled_run(run_sid, prompt):
+            release.wait(timeout=5)
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(run_sid)
+                live["running"] = False
+                live["approvals"] = []
+                live["modified"] = time.time()
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(run_sid, None)
+                self.g.active.discard(run_sid)
+                self.g.stopping.discard(run_sid)
+        self.g.run = controlled_run
+
+        commits = []
+        self.g.db.set_trace_callback(lambda sql: commits.append(sql) if sql.strip().upper() == "COMMIT" else None)
+        try:
+            # 1. submit flushes atomically with requests insert.
+            commits.clear()
+            submitted = self.g.submit(sid, {"text": "stream test", "requestID": str(uuid.uuid4())})
+            self.assertEqual(len(commits), 1)
+            self.assertIn(sid, self.g.active_sessions)
+            # Defensive copy check: mutating returned dict does not corrupt active buffer.
+            submitted["messages"].clear()
+            self.assertEqual(len(self.g.get(sid)["messages"]), 2)
+
+            # 2. Token deltas update memory & revision without committing to SQLite.
+            commits.clear()
+            rev_before = self.g.get(sid)["revision"]
+            for i in range(10):
+                self.g.ingest(sid, {"event": "step_update", "step_update": {"step_index": 0, "step_type": "agent_response", "text_delta": f"t{i}"}})
+            self.assertEqual(len(commits), 0)
+            live_snapshot = self.g.get(sid)
+            self.assertEqual(live_snapshot["revision"], rev_before + 10)
+            self.assertEqual(live_snapshot["messages"][-1]["text"], "".join(f"t{i}" for i in range(10)))
+
+            # 3. Checkpoint interval elapsing triggers a coalesced flush.
+            self.g.active_sessions[sid]["last_flush"] -= 120.0
+            self.g.ingest(sid, {"event": "step_update", "step_update": {"step_index": 0, "step_type": "agent_response", "text_delta": "!"}})
+            self.assertEqual(len(commits), 1)
+
+            # 4. approvals_changed flushes immediately.
+            commits.clear()
+            self.g.approvals_changed(sid, [{"id": str(uuid.uuid4()), "tool": "run_command"}])
+            self.assertEqual(len(commits), 1)
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertEqual(len(persisted["approvals"]), 1)
+
+            # 5. Followups.claim flushes immediately.
+            steer_id = str(uuid.uuid4())
+            self.g.submit(sid, {"text": "steer now", "delivery": "steer", "requestID": steer_id})
+            commits.clear()
+            claimed = self.g.followups.claim(sid)
+            self.assertEqual(claimed, [{"userMessage": "steer now"}])
+            self.assertEqual(len(commits), 1)
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertEqual(persisted["messages"][-1]["guidance"][0]["id"], steer_id)
+
+            # 6. Token delta followed by result flushes immediately.
+            commits.clear()
+            self.g.ingest(sid, {"event": "step_update", "step_update": {"step_index": 0, "step_type": "agent_response", "text_delta": " more"}})
+            self.assertEqual(len(commits), 0)
+            self.g.ingest(sid, {"event": "result", "result": {"status": "SUCCESS", "response": "final answer"}})
+            self.assertEqual(len(commits), 1)
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertEqual(persisted["messages"][-1]["finalText"], "final answer")
+
+            # 7. Token delta followed by stop flushes immediately.
+            commits.clear()
+            self.g.ingest(sid, {"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": "before stop"}})
+            self.assertEqual(len(commits), 0)
+            self.g.stop(sid)
+            self.assertEqual(len(commits), 1)
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertEqual(persisted["messages"][-1]["text"], "before stop")
+
+            # 8. Turn completion flushes immediately and clears active_sessions.
+            commits.clear()
+            release.set()
+            final = self.wait(sid)
+            self.assertFalse(final["running"])
+            self.assertNotIn(sid, self.g.active_sessions)
+            self.assertGreaterEqual(len(commits), 1)
+        finally:
+            release.set()
+            self.g.db.set_trace_callback(None)
+            self.g.run = original_run
+            self.g.review = None
+
+    def test_inbox_excluded_from_sessions_table_and_snapshot_cached(self):
+        s = self.g.create({})
+        sid = s["id"]
+        self.g.run = lambda _sid, _prompt: None
+        self.g.submit(sid, {"text": "active turn", "requestID": str(uuid.uuid4())})
+        queued_id = str(uuid.uuid4())
+        self.g.submit(sid, {"text": "queued followup", "delivery": "queue", "requestID": queued_id})
+
+        # Persisted sessions.data must NOT contain "inbox".
+        raw_row = self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+        persisted = json.loads(raw_row)
+        self.assertNotIn("inbox", persisted)
+
+        # Gateway.get still attaches the live inbox snapshot.
+        got = self.g.get(sid)
+        self.assertEqual([item["id"] for item in got["inbox"]], [queued_id])
+
+        # Repeated Followups.snapshot calls hit cache with zero inbox SELECTs.
+        inbox_selects = []
+        self.g.db.set_trace_callback(lambda sql: inbox_selects.append(sql) if "FROM inbox" in sql else None)
+        try:
+            self.g.get(sid)
+            self.g.get(sid)
+            self.assertEqual(len(inbox_selects), 0)
+
+            # Mutating inbox invalidates the snapshot cache.
+            self.g.followups.change(sid, queued_id, "cancel")
+            self.assertEqual(self.g.get(sid)["inbox"], [])
+            self.assertGreaterEqual(len(inbox_selects), 1)
+        finally:
+            self.g.db.set_trace_callback(None)
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+            self.g.delete(sid)
+            self.assertNotIn(sid, self.g.followups._snapshot_cache)
+
+    def test_concurrent_sse_clients_reuse_cached_payload_and_invalidate_on_change(self):
+        import gateway as gateway_module
+        s = self.g.create({})
+        sid = s["id"]
+        self.g.run = lambda _sid, _prompt: None
+        self.g.submit(sid, {"text": "sse cache test", "requestID": str(uuid.uuid4())})
+
+        dumps_calls = []
+        real_dumps = gateway_module.json.dumps
+        def counting_dumps(*args, **kwargs):
+            dumps_calls.append(1)
+            return real_dumps(*args, **kwargs)
+
+        try:
+            gateway_module.json.dumps = counting_dumps
+            # Two concurrent SSE clients requesting the same revision share one serialization.
+            rev1, running1, payload1 = self.g.sse_state(sid, -1)
+            rev2, running2, payload2 = self.g.sse_state(sid, -1)
+            self.assertTrue(running1 and running2)
+            self.assertEqual(rev1, rev2)
+            self.assertIs(payload1, payload2)
+            self.assertEqual(len(dumps_calls), 1)
+            decoded = json.loads(payload1.decode()[6:])
+            self.assertIn("inbox", decoded)
+
+            # Unchanged revision returns None payload without calling json.dumps.
+            rev3, _, payload3 = self.g.sse_state(sid, rev1)
+            self.assertEqual(rev3, rev1)
+            self.assertIsNone(payload3)
+            self.assertEqual(len(dumps_calls), 1)
+
+            # Revision change invalidates SSE cache and re-serializes once.
+            self.g.ingest(sid, {"event": "step_update", "step_update": {"step_index": 0, "step_type": "agent_response", "text_delta": "hi"}})
+            rev4, _, payload4 = self.g.sse_state(sid, rev1)
+            rev5, _, payload5 = self.g.sse_state(sid, rev1)
+            self.assertGreater(rev4, rev1)
+            self.assertIs(payload4, payload5)
+            self.assertEqual(len(dumps_calls), 2)
+            self.assertEqual(json.loads(payload4.decode()[6:])["messages"][-1]["text"], "hi")
+
+            # Inbox mutation invalidates SSE cache even if read directly.
+            self.g.followups.invalidate(sid)
+            rev6, _, payload6 = self.g.sse_state(sid, -1)
+            self.assertEqual(rev6, rev4)
+            self.assertIsNotNone(payload6)
+            self.assertEqual(len(dumps_calls), 3)
+        finally:
+            gateway_module.json.dumps = real_dumps
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+
 
 if __name__ == "__main__":
     unittest.main()

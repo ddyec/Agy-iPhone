@@ -116,6 +116,188 @@ import Foundation
         check(diffStats.count == 2, "Aggregate file diff stats per edited file")
         check(diffStats[0].fileName == "AGYApp.swift" && diffStats[0].added == 2 && diffStats[0].removed == 1, "Trim common prefix/suffix and count changed lines case-insensitively")
         check(diffStats[1].fileName == "NativeCore.swift" && diffStats[1].added == 5 && diffStats[1].removed == 2, "Fallback diff counts from toolOutput")
+
+        // Incremental turn cache equivalence, invalidation, session switching, and benchmark
+        func turnsDeepEqual(_ lhs: [NativeConversationTurn], _ rhs: [NativeConversationTurn]) -> Bool {
+            guard lhs.count == rhs.count && lhs == rhs else { return false }
+            for (a, b) in zip(lhs, rhs) {
+                if a.id != b.id || a.user != b.user || a.process != b.process || a.conclusion != b.conclusion ||
+                   a.running != b.running || a.sections != b.sections || a.thinkingMessages != b.thinkingMessages ||
+                   a.executionSections != b.executionSections || a.toolMessages != b.toolMessages ||
+                   a.fileChanges != b.fileChanges || a.surfacedToolSVGs != b.surfacedToolSVGs ||
+                   a.fingerprint != b.fingerprint {
+                    return false
+                }
+            }
+            return true
+        }
+        func makeSession(id: String, revision: Int, running: Bool, messages: [AGYMessage]) -> AGYSession {
+            AGYSession(id: id, name: "Bench", cwd: "/workspace", model: "test", mode: "plan", modified: 1, running: running, conversationID: id, error: "", revision: revision, messages: messages)
+        }
+        func makeHistoricalTurn(index: Int) -> [AGYMessage] {
+            let userMsg = AGYMessage(id: "u-\(index)", role: "user", text: "请更新模块 \(index)")
+            let editTool = AGYTool(
+                id: "1",
+                name: "edit_file",
+                state: "DONE",
+                parameters: .object([
+                    "Path": .string("/workspace/Sources/Module\(index).swift"),
+                    "Target": .string("let version = \(index)\nlet stable = true\nlet oldLine = \(index)"),
+                    "Replacement": .string("let version = \(index + 1)\nlet stable = true\nlet newLine = \(index * 2)")
+                ]),
+                output: "Edited file (+2/-2 lines)."
+            )
+            let svgTool = AGYTool(
+                id: "2",
+                name: "write_file",
+                state: "DONE",
+                parameters: .object([
+                    "Path": .string("/workspace/docs/diagram-\(index).svg"),
+                    "Content": .string("<svg viewBox=\"0 0 60 60\"><rect width=\"\(index + 10)\" height=\"20\"/></svg>")
+                ]),
+                output: "Created file."
+            )
+            let assistantMsg = AGYMessage(
+                id: "a-\(index)",
+                role: "assistant",
+                text: "已完成模块 \(index) 更新",
+                tools: [editTool, svgTool],
+                steps: [
+                    AGYResponseStep(index: 0, text: "分析模块 \(index)", thinking: "检查依赖 \(index)"),
+                    AGYResponseStep(index: 3, text: "已完成模块 \(index) 更新")
+                ],
+                finalText: "已完成模块 \(index) 更新"
+            )
+            return [userMsg, assistantMsg]
+        }
+
+        // 1. Multi-turn streaming sequence with tool updates, guidance, and running true -> false transition
+        var cache = NativeConversationPresentationCache()
+        var seqMessages = makeHistoricalTurn(index: 0) + makeHistoricalTurn(index: 1)
+        let activeUser = AGYMessage(id: "u-live", role: "user", text: "继续优化")
+        let liveAssistantTick1 = AGYMessage(
+            id: "a-live",
+            role: "assistant",
+            text: "正在处理",
+            tools: [AGYTool(id: "1", name: "edit_file", state: "RUNNING", parameters: .object(["Path": .string("/workspace/Sources/Live.swift"), "Target": .string("old"), "Replacement": .string("new")]), output: "")],
+            steps: [AGYResponseStep(index: 0, text: "正在处理", thinking: "思考中")],
+            finalText: ""
+        )
+        seqMessages.append(contentsOf: [activeUser, liveAssistantTick1])
+        let s1 = makeSession(id: "sess-1", revision: 1, running: true, messages: seqMessages)
+        cache.update(session: s1)
+        let full1 = NativeConversationPresentation.turns(seqMessages.flatMap(\.presented), live: nil, running: true)
+        check(turnsDeepEqual(cache.turns, full1), "Initial streaming session matches full rebuild")
+        check(cache.lastRebuildStats.rebuiltTurns == 3 && cache.lastRebuildStats.reusedTurns == 0, "Initial load builds all 3 turns")
+
+        // Same revision/running is a no-op
+        cache.update(session: s1)
+        check(cache.lastRebuildStats.rebuiltTurns == 0 && cache.lastRebuildStats.reusedTurns == 3, "Identical session revision skips rebuild")
+
+        // Tick 2: tool finishes + mid-turn guidance added
+        let liveAssistantTick2 = AGYMessage(
+            id: "a-live",
+            role: "assistant",
+            text: "正在验证修改",
+            tools: [
+                AGYTool(id: "1", name: "edit_file", state: "DONE", parameters: .object(["Path": .string("/workspace/Sources/Live.swift"), "Target": .string("old"), "Replacement": .string("new")]), output: "Edited (+1/-1 lines)."),
+                AGYTool(id: "2", name: "write_file", state: "DONE", parameters: .object(["Path": .string("/workspace/live.svg"), "Content": .string("<svg><circle r=\"5\"/></svg>")]), output: "Written")
+            ],
+            steps: [AGYResponseStep(index: 0, text: "正在验证修改", thinking: "思考中")],
+            finalText: "",
+            guidance: [AGYGuidance(id: "g-1", index: 1, text: "保持兼容性")]
+        )
+        seqMessages[seqMessages.count - 1] = liveAssistantTick2
+        let s2 = makeSession(id: "sess-1", revision: 2, running: true, messages: seqMessages)
+        cache.update(session: s2)
+        let full2 = NativeConversationPresentation.turns(seqMessages.flatMap(\.presented), live: nil, running: true)
+        check(turnsDeepEqual(cache.turns, full2), "Streaming tool + guidance update matches full rebuild")
+        check(cache.lastRebuildStats.reusedTurns == 2 && cache.lastRebuildStats.rebuiltTurns == 1, "Historical turns reused while only trailing turn rebuilds")
+
+        // Tick 3: running transitions true -> false with finalText populated
+        let liveAssistantFinal = AGYMessage(
+            id: "a-live",
+            role: "assistant",
+            text: "优化完成",
+            tools: liveAssistantTick2.tools,
+            steps: liveAssistantTick2.steps,
+            finalText: "优化完成",
+            guidance: liveAssistantTick2.guidance
+        )
+        seqMessages[seqMessages.count - 1] = liveAssistantFinal
+        let s3 = makeSession(id: "sess-1", revision: 3, running: false, messages: seqMessages)
+        cache.update(session: s3)
+        let full3 = NativeConversationPresentation.turns(seqMessages.flatMap(\.presented), live: nil, running: false)
+        check(turnsDeepEqual(cache.turns, full3), "Running true -> false transition matches full rebuild")
+        check(cache.turns.last?.conclusion?.text == "优化完成", "Trailing turn promotes conclusion on completion")
+        check(cache.turns.last?.fileChanges.count == 2 && cache.turns.last?.surfacedToolSVGs.count == 1, "Trailing turn populates fileChanges and surfacedToolSVGs on completion")
+        check(cache.lastRebuildStats.reusedTurns == 2 && cache.lastRebuildStats.rebuiltTurns == 1, "Completion rebuilds only trailing turn once")
+
+        // Tick 4: running transitions true -> false even with identical messages
+        let s4Running = makeSession(id: "sess-1", revision: 4, running: true, messages: seqMessages)
+        cache.update(session: s4Running)
+        check(cache.turns.last?.conclusion == nil && cache.turns.last?.fileChanges.isEmpty == true, "Running trailing turn folds conclusion and defers diffs")
+        let s5Stopped = makeSession(id: "sess-1", revision: 5, running: false, messages: seqMessages)
+        cache.update(session: s5Stopped)
+        let full5 = NativeConversationPresentation.turns(seqMessages.flatMap(\.presented), live: nil, running: false)
+        check(turnsDeepEqual(cache.turns, full5), "Running transition without message mutation invalidates and rebuilds trailing turn")
+        check(cache.lastRebuildStats.reusedTurns == 2 && cache.lastRebuildStats.rebuiltTurns == 1, "Only trailing turn rebuilds on running flag flip")
+
+        // Session switch and nil clear
+        let otherSession = makeSession(id: "sess-2", revision: 1, running: false, messages: makeHistoricalTurn(index: 99))
+        cache.update(session: otherSession)
+        check(cache.turns.count == 1 && cache.turns[0].id == "u-99" && cache.cachedTurnCount == 1 && cache.cachedMessageCount == 2, "Switching session clears prior cached turns and messages")
+        cache.update(session: nil)
+        check(cache.turns.isEmpty && cache.presentedMessages.isEmpty && cache.cachedTurnCount == 0 && cache.cachedMessageCount == 0, "Setting selected session to nil clears all cached state")
+
+        // 2. Benchmark over 120 historical turns across 50 streaming ticks
+        let historicalTurnCount = 120
+        let tickCount = 50
+        var benchMessages: [AGYMessage] = []
+        benchMessages.reserveCapacity(historicalTurnCount * 2 + 2)
+        for i in 0..<historicalTurnCount {
+            benchMessages.append(contentsOf: makeHistoricalTurn(index: i))
+        }
+        benchMessages.append(AGYMessage(id: "u-bench-live", role: "user", text: "流式基准测试"))
+        benchMessages.append(AGYMessage(id: "a-bench-live", role: "assistant", text: "开始", steps: [AGYResponseStep(index: 0, text: "开始")], finalText: ""))
+
+        var benchCache = NativeConversationPresentationCache()
+        benchCache.update(session: makeSession(id: "bench", revision: 0, running: true, messages: benchMessages))
+
+        var fullRebuildElapsed: Double = 0
+        var incrementalElapsed: Double = 0
+        var streamedText = "开始"
+        for tick in 1...tickCount {
+            streamedText += " token-\(tick)"
+            benchMessages[benchMessages.count - 1] = AGYMessage(
+                id: "a-bench-live",
+                role: "assistant",
+                text: streamedText,
+                steps: [AGYResponseStep(index: 0, text: streamedText, thinking: "推理中 \(tick)")],
+                finalText: ""
+            )
+            let snap = makeSession(id: "bench", revision: tick, running: true, messages: benchMessages)
+
+            let t0 = Date().timeIntervalSinceReferenceDate
+            let fullFlat = benchMessages.flatMap(\.presented)
+            let fullTurns = NativeConversationPresentation.turns(fullFlat, live: nil, running: snap.running)
+            fullRebuildElapsed += Date().timeIntervalSinceReferenceDate - t0
+
+            let t1 = Date().timeIntervalSinceReferenceDate
+            benchCache.update(session: snap)
+            incrementalElapsed += Date().timeIntervalSinceReferenceDate - t1
+
+            check(benchCache.lastRebuildStats.reusedTurns == historicalTurnCount && benchCache.lastRebuildStats.rebuiltTurns == 1, "Benchmark tick \(tick) reuses all \(historicalTurnCount) historical turns")
+            if tick == 1 || tick == tickCount {
+                check(turnsDeepEqual(benchCache.turns, fullTurns), "Benchmark tick \(tick) matches full rebuild output")
+            }
+        }
+        let fullMs = fullRebuildElapsed * 1000.0
+        let incMs = incrementalElapsed * 1000.0
+        let speedup = fullRebuildElapsed / max(incrementalElapsed, 1e-9)
+        print(String(format: "Benchmark (%d historical turns x %d ticks): full=%.2f ms (%.3f ms/tick), incremental=%.2f ms (%.3f ms/tick), speedup=%.1fx", historicalTurnCount, tickCount, fullMs, fullMs / Double(tickCount), incMs, incMs / Double(tickCount), speedup))
+        check(incrementalElapsed < fullRebuildElapsed, "Incremental turn cache is faster than full rebuild over \(historicalTurnCount) historical turns")
+
         print("Passed \(checks) conversation presentation and download link checks")
     }
 }
