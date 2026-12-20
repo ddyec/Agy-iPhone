@@ -11,6 +11,7 @@ class Followups:
         self.g = gateway
         self._snapshot_cache = {}
         gateway.db.execute('CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)')
+        gateway.db.execute('CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox(session)')
         # Never replay an execution or context injection after a process crash.
         for rid, raw in gateway.db.execute('SELECT id,data FROM inbox').fetchall():
             item = json.loads(raw)
