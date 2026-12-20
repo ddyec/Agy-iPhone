@@ -9,6 +9,7 @@ import uuid
 class Followups:
     def __init__(self, gateway):
         self.g = gateway
+        self._snapshot_cache = {}
         gateway.db.execute('CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)')
         # Never replay an execution or context injection after a process crash.
         for rid, raw in gateway.db.execute('SELECT id,data FROM inbox').fetchall():
@@ -19,21 +20,35 @@ class Followups:
                 self.write(item)
         gateway.db.commit()
 
+    def invalidate(self, sid):
+        with self.g.lock:
+            self._snapshot_cache.pop(sid, None)
+            self.g.invalidate_sse_cache(sid)
+
     def write(self, item):
         self.g.db.execute('INSERT INTO inbox VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data', (item['id'], item['sessionID'], json.dumps(item, ensure_ascii=False)))
+        self.invalidate(item['sessionID'])
 
     def items(self, sid):
         return [json.loads(raw) for (raw,) in self.g.db.execute('SELECT data FROM inbox WHERE session=? ORDER BY rowid', (sid,))]
 
     def snapshot(self, sid):
-        items = self.items(sid)
-        active = [v for v in items if v['status'] in ('pending', 'held', 'unknown', 'dispatching', 'running')]
-        recent = [v for v in items if v['status'] in ('delivered', 'done')][-10:]
-        keys = ('id', 'sessionID', 'delivery', 'status', 'text', 'createdAt', 'error', 'attachmentCount')
-        return [{k: v[k] for k in keys} for v in active + recent]
+        with self.g.lock:
+            cached = self._snapshot_cache.get(sid)
+            if cached is not None:
+                return [dict(v) for v in cached]
+            items = self.items(sid)
+            active = [v for v in items if v['status'] in ('pending', 'held', 'unknown', 'dispatching', 'running')]
+            recent = [v for v in items if v['status'] in ('delivered', 'done')][-10:]
+            keys = ('id', 'sessionID', 'delivery', 'status', 'text', 'createdAt', 'error', 'attachmentCount')
+            result = [{k: v[k] for k in keys} for v in active + recent]
+            self._snapshot_cache[sid] = result
+            return [dict(v) for v in result]
 
     def touch(self, sid):
-        self.g.save(self.g.get(sid))
+        with self.g.lock:
+            s, _ = self.g._get_live_session_locked(sid)
+            self.g._save_locked(s)
 
     def prepare(self, sid, body):
         g = self.g
@@ -94,7 +109,8 @@ class Followups:
     def claim(self, sid):
         g = self.g
         with g.lock:
-            if not g.get(sid)['running'] or sid not in g.active: return []
+            s, _ = g._get_live_session_locked(sid)
+            if not s['running'] or sid not in g.active: return []
             selected = []
             total = 0
             for item in self.items(sid):
@@ -103,13 +119,13 @@ class Followups:
                 if selected and total+size>512*1024: break
                 selected.append(item); total += size
             if not selected: return []
-            s = g.get(sid); message = s['messages'][-1]
+            message = s['messages'][-1]
             indices = [v.get('index',0) for v in message.get('steps',[])]+[int(t['id']) for t in message.get('tools',[]) if str(t['id']).isdigit()]
             position = max(indices, default=-1)+1
             for item in selected:
                 item['status']='delivered'; self.write(item)
                 message.setdefault('guidance',[]).append({'id':item['id'],'index':position,'text':item['text'] or '补充文件引用'})
-            g.save(s)
+            g._save_locked(s)
             return [{'userMessage':v['prompt']} for v in selected]
 
     def change(self, sid, rid, action):
