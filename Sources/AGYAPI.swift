@@ -130,8 +130,11 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
 @MainActor final class AGYAPI {
     var credentials: AGYCredentials
     private let policy = AGYRedirectPolicy()
+    private let externalPolicy = AGYExternalRedirectPolicy()
     private let session: URLSession
+    private let externalSession: URLSession
     private let userAgent: String
+    static let maxPreviewBytes = 25 * 1024 * 1024
     init(credentials: AGYCredentials) {
         self.credentials = credentials
         let os = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
@@ -143,6 +146,14 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: config, delegate: policy, delegateQueue: nil)
+        let externalConfig = URLSessionConfiguration.ephemeral
+        externalConfig.timeoutIntervalForRequest = 65
+        externalConfig.timeoutIntervalForResource = 600
+        externalConfig.httpCookieStorage = nil
+        externalConfig.urlCredentialStorage = nil
+        externalConfig.httpShouldSetCookies = false
+        externalConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        externalSession = URLSession(configuration: externalConfig, delegate: externalPolicy, delegateQueue: nil)
     }
     func request(_ path: String, query: [String: String] = [:], method: String = "GET", body: WireValue? = nil) throws -> URLRequest {
         var target = URLComponents(url: credentials.url.appendingPathComponent("v1").appendingPathComponent(path), resolvingAgainstBaseURL: false)!
@@ -186,6 +197,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         var req = try request("sessions/\(sessionID)/files", query: ["path": path])
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (temporary, response) = try await session.download(for: req)
+        defer { try? FileManager.default.removeItem(at: temporary) }
         try validate(response)
         return try protect(temporary, name: NativeFileRules.safeFilename(name ?? path))
     }
@@ -197,14 +209,44 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
 
     func downloadExternal(_ url: URL) async throws -> URL {
         guard NativeDownloadLinks.isExternalFile(url) else { throw AGYError.message("不支持此下载地址") }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil; configuration.httpShouldSetCookies = false
-        let external = URLSession(configuration: configuration, delegate: AGYExternalRedirectPolicy(), delegateQueue: nil)
-        defer { external.finishTasksAndInvalidate() }
         // No gateway authorization header is ever added to external downloads.
-        let (temporary, response) = try await external.download(from: url)
+        let (temporary, response) = try await externalSession.download(from: url)
+        defer { try? FileManager.default.removeItem(at: temporary) }
         try validate(response)
         return try protect(temporary, name: NativeFileRules.safeFilename(response.suggestedFilename ?? url.lastPathComponent))
+    }
+
+    func downloadPreviewData(_ path: String, sessionID: String) async throws -> Data {
+        guard !sessionID.isEmpty else { throw AGYError.message("请先选择会话") }
+        var req = try request("sessions/\(sessionID)/files", query: ["path": path])
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (temporary, response) = try await session.download(for: req)
+        return try await readTransientPreview(temporary, response: response)
+    }
+
+    func downloadExternalPreviewData(_ url: URL) async throws -> Data {
+        guard NativeDownloadLinks.isExternalFile(url) else { throw AGYError.message("不支持此下载地址") }
+        // No gateway authorization header is ever added to external preview downloads.
+        let (temporary, response) = try await externalSession.download(from: url)
+        return try await readTransientPreview(temporary, response: response)
+    }
+
+    private func readTransientPreview(_ temporary: URL, response: URLResponse) async throws -> Data {
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try validate(response)
+        if response.expectedContentLength > Int64(Self.maxPreviewBytes) {
+            throw AttachmentImportError.tooLarge
+        }
+        let values = try temporary.resourceValues(forKeys: [.fileSizeKey])
+        guard (values.fileSize ?? 0) <= Self.maxPreviewBytes else {
+            throw AttachmentImportError.tooLarge
+        }
+        let maxBytes = Self.maxPreviewBytes
+        return try await Task.detached(priority: .userInitiated) {
+            let data = try Data(contentsOf: temporary)
+            guard data.count <= maxBytes else { throw AttachmentImportError.tooLarge }
+            return data
+        }.value
     }
     func sessionSnapshot(_ id: String, sinceRevision: Int? = nil) async throws -> AGYSession? {
         var query: [String: String] = [:]
@@ -266,5 +308,8 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
             receive(snapshot)
         }
     }
-    func invalidate() { session.invalidateAndCancel() }
+    func invalidate() {
+        session.invalidateAndCancel()
+        externalSession.invalidateAndCancel()
+    }
 }
