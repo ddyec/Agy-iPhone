@@ -762,63 +762,204 @@ class Gateway:
             return (refs[0].get("name") or "新会话")[:28]
         return "新会话"
 
+    @staticmethod
+    def _read_jsonl_incremental(path, offset, max_bytes):
+        with path.open("rb") as f:
+            fstat = os.fstat(f.fileno())
+            if fstat.st_size > max_bytes or offset >= fstat.st_size:
+                return [], offset
+            f.seek(offset)
+            data = f.read(max_bytes - offset + 1)
+        if offset + len(data) > max_bytes:
+            return [], offset
+        last_nl = data.rfind(b"\n")
+        if last_nl == -1:
+            return [], offset
+        complete = data[:last_nl + 1]
+        new_offset = offset + last_nl + 1
+        objects = []
+        for raw_line in complete.splitlines():
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                objects.append(obj)
+        return objects, new_offset
+
+    @staticmethod
+    def _apply_transcript_record(cursor, obj):
+        t = obj.get("type")
+        if t == "PLANNER_RESPONSE":
+            idx = obj.get("step_index", 0)
+            cursor["turn_steps"][idx] = obj
+            for offset, tc in enumerate(obj.get("tool_calls") or []):
+                if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+                    cursor["turn_tool_args"][idx + 1 + offset] = (tc.get("name") or "", tc["args"])
+        elif t == "GENERIC":
+            c = obj.get("content") or ""
+            if c:
+                cursor["turn_tool_outputs"][obj.get("step_index", 0)] = c
+
     def sync_transcript(self, s):
         if not self.profile_home or not s.get("conversationID") or not s.get("messages"):
             return False
         m = s["messages"][-1]
         if m.get("role") != "assistant":
             return False
+        cid = s["conversationID"]
         try:
-            uuid.UUID(s["conversationID"])
-            transcript = self.profile_home / ".gemini/antigravity-cli/brain" / s["conversationID"] / ".system_generated/logs/transcript.jsonl"
+            uuid.UUID(cid)
+            transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
+            if transcript.is_symlink() or not transcript.is_file():
+                return False
             stat = transcript.stat()
-            full_path = transcript.with_name("transcript_full.jsonl")
-            full_size = full_path.stat().st_size if full_path.is_file() and not full_path.is_symlink() else 0
         except (ValueError, TypeError, AttributeError, OSError):
             return False
-        sig = (stat.st_mtime_ns, stat.st_size, full_size)
-        if self.transcript_state.get(s["id"]) == sig:
+        if stat.st_size > 16 * 1024 * 1024:
             return False
-        self.transcript_state[s["id"]] = sig
-        objects = self._read_transcript_objects(transcript)
-        if not objects:
+
+        sid = s["id"]
+        cursor = self.transcript_state.get(sid)
+        needs_reset = (
+            cursor is None
+            or cursor["conversation_id"] != cid
+            or cursor["dev"] != stat.st_dev
+            or cursor["ino"] != stat.st_ino
+            or stat.st_size < cursor["offset"]
+        )
+        if needs_reset:
+            cursor = {
+                "conversation_id": cid,
+                "dev": stat.st_dev,
+                "ino": stat.st_ino,
+                "offset": 0,
+                "size": 0,
+                "mtime_ns": 0,
+                "full_dev": None,
+                "full_ino": None,
+                "full_offset": 0,
+                "full_size": 0,
+                "turn_start_step": None,
+                "turn_steps": {},
+                "turn_tool_outputs": {},
+                "turn_tool_args": {},
+                "pending_truncated": {},
+                "early_full": {},
+            }
+            self.transcript_state[sid] = cursor
+            transcript_changed = True
+        else:
+            transcript_changed = (
+                stat.st_size != cursor["size"]
+                or stat.st_mtime_ns != cursor["mtime_ns"]
+            )
+
+        if not transcript_changed and not cursor["pending_truncated"]:
             return False
-        turn_steps = []
-        turn_tool_outputs = {}
-        turn_tool_args = {}
-        for obj in objects:
-            t = obj.get("type")
-            if t == "USER_INPUT":
-                if obj.get("source") in (None, "", "USER_EXPLICIT"):
-                    turn_steps = []
-                    turn_tool_outputs = {}
-                    turn_tool_args = {}
-            elif t == "PLANNER_RESPONSE":
-                turn_steps.append(obj)
-                base_idx = obj.get("step_index", 0)
-                for offset, tc in enumerate(obj.get("tool_calls") or []):
-                    if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
-                        turn_tool_args[base_idx + 1 + offset] = (tc.get("name") or "", tc["args"])
-            elif t == "GENERIC":
-                c = obj.get("content") or ""
-                if c:
-                    turn_tool_outputs[obj.get("step_index", 0)] = c
+
+        transcript_updated = False
+        if transcript_changed:
+            try:
+                objects, new_offset = self._read_jsonl_incremental(transcript, cursor["offset"], 16 * 1024 * 1024)
+            except OSError:
+                return False
+            cursor["offset"] = new_offset
+            cursor["size"] = stat.st_size
+            cursor["mtime_ns"] = stat.st_mtime_ns
+            for obj in objects:
+                t = obj.get("type")
+                if t == "USER_INPUT":
+                    if obj.get("source") in (None, "", "USER_EXPLICIT"):
+                        cursor["turn_start_step"] = obj.get("step_index", 0)
+                        cursor["turn_steps"].clear()
+                        cursor["turn_tool_outputs"].clear()
+                        cursor["turn_tool_args"].clear()
+                        cursor["pending_truncated"].clear()
+                        cursor["early_full"].clear()
+                elif t in ("PLANNER_RESPONSE", "GENERIC"):
+                    key = (obj.get("step_index"), t)
+                    if obj.get("truncated_fields"):
+                        early_obj = cursor["early_full"].pop(key, None)
+                        if early_obj is not None:
+                            obj = early_obj
+                        else:
+                            cursor["pending_truncated"][key] = True
+                    else:
+                        cursor["pending_truncated"].pop(key, None)
+                    self._apply_transcript_record(cursor, obj)
+                    transcript_updated = True
+
+        full_updated = False
+        if cursor["pending_truncated"]:
+            full_path = transcript.with_name("transcript_full.jsonl")
+            try:
+                if not full_path.is_symlink() and full_path.is_file():
+                    full_stat = full_path.stat()
+                    if full_stat.st_size <= 64 * 1024 * 1024:
+                        full_reset = (
+                            cursor["full_dev"] != full_stat.st_dev
+                            or cursor["full_ino"] != full_stat.st_ino
+                            or full_stat.st_size < cursor["full_offset"]
+                        )
+                        if full_reset:
+                            cursor["full_dev"] = full_stat.st_dev
+                            cursor["full_ino"] = full_stat.st_ino
+                            cursor["full_offset"] = 0
+                            cursor["full_size"] = 0
+                        if full_reset or full_stat.st_size != cursor["full_size"]:
+                            full_objects, new_full_offset = self._read_jsonl_incremental(
+                                full_path, cursor["full_offset"], 64 * 1024 * 1024
+                            )
+                            cursor["full_offset"] = new_full_offset
+                            cursor["full_size"] = full_stat.st_size
+                            turn_start = cursor["turn_start_step"]
+                            for full_obj in full_objects:
+                                key = (full_obj.get("step_index"), full_obj.get("type"))
+                                if key in cursor["pending_truncated"]:
+                                    cursor["pending_truncated"].pop(key, None)
+                                    self._apply_transcript_record(cursor, full_obj)
+                                    full_updated = True
+                                elif turn_start is None or (
+                                    isinstance(full_obj.get("step_index"), int)
+                                    and full_obj.get("step_index") >= turn_start
+                                ):
+                                    if full_obj.get("type") in ("PLANNER_RESPONSE", "GENERIC"):
+                                        cursor["early_full"][key] = full_obj
+            except OSError:
+                pass
+
+        if not transcript_updated and not full_updated:
+            return False
+
+        turn_steps = cursor["turn_steps"]
+        turn_tool_outputs = cursor["turn_tool_outputs"]
+        turn_tool_args = cursor["turn_tool_args"]
         if not turn_steps and not turn_tool_outputs and not turn_tool_args:
             return False
         parts = m.setdefault("steps", [])
+        steps_by_index = {}
+        for v in parts:
+            v_idx = v.get("index")
+            if v_idx not in steps_by_index:
+                steps_by_index[v_idx] = v
         changed = False
-        for obj in turn_steps:
+        for obj in turn_steps.values():
             idx = obj.get("step_index", 0)
             thinking = (obj.get("thinking") or "").strip()
             content = obj.get("content") or ""
             if not thinking and not content:
                 continue
-            item = next((v for v in parts if v.get("index") == idx), None)
+            item = steps_by_index.get(idx)
             if item is None:
                 item = {"index": idx, "text": content}
                 if thinking:
                     item["thinking"] = thinking
                 parts.append(item)
+                steps_by_index[idx] = item
                 changed = True
             else:
                 if thinking and item.get("thinking") != thinking:
@@ -1378,6 +1519,7 @@ class Gateway:
             self.followups.invalidate(sid)
             self._sse_cache.pop(sid, None)
             self.active_sessions.pop(sid, None)
+            self.transcript_state.pop(sid, None)
 
 
 class Handler(BaseHTTPRequestHandler):

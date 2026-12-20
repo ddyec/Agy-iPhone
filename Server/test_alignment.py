@@ -574,6 +574,295 @@ class AlignmentTests(unittest.TestCase):
         finally:
             self.g.review.finish(token)
 
+    def test_incremental_tailing_partial_lines_and_system_sdk(self):
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript.write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "t1", "content": "Step 1"}),
+        ]) + "\n", encoding="utf-8")
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u1", "role": "user", "text": "Turn 1"},
+            {"id": "a1", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        self.g.save(s)
+
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [1])
+        first_offset = self.g.transcript_state[s["id"]]["offset"]
+        self.assertEqual(first_offset, transcript.stat().st_size)
+
+        # No-op when file has not changed
+        self.assertFalse(self.g.sync_transcript(s))
+
+        # Append partial JSON line without trailing newline: offset must not advance
+        step2_line = json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "thinking": "t2", "content": "Step 2"}) + "\n"
+        split_at = len(step2_line) // 2
+        with transcript.open("ab") as f:
+            f.write(step2_line[:split_at].encode("utf-8"))
+        self.assertFalse(self.g.sync_transcript(s))
+        self.assertEqual(self.g.transcript_state[s["id"]]["offset"], first_offset)
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [1])
+
+        # Complete the partial line: offset advances and step 2 is parsed
+        with transcript.open("ab") as f:
+            f.write(step2_line[split_at:].encode("utf-8"))
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual(self.g.transcript_state[s["id"]]["offset"], transcript.stat().st_size)
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [1, 2])
+
+        # Append SYSTEM_SDK USER_INPUT + step 4: must preserve steps 1 and 2
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 3, "source": "SYSTEM_SDK", "type": "USER_INPUT", "content": "continue"}) + "\n")
+            f.write(json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "thinking": "t4", "content": "Step 4"}) + "\n")
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [1, 2, 4])
+
+        # New USER_EXPLICIT clears active-turn state for next assistant message
+        s["messages"].append({"id": "u2", "role": "user", "text": "Turn 2"})
+        s["messages"].append({"id": "a2", "role": "assistant", "text": "", "steps": [], "tools": []})
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Turn 2"}) + "\n")
+            f.write(json.dumps({"step_index": 6, "type": "PLANNER_RESPONSE", "thinking": "t6", "content": "Step 6"}) + "\n")
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [6])
+
+    def test_transcript_truncation_inode_replacement_and_delete_cleanup(self):
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript.write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Long initial prompt " + "x" * 200}),
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Initial step " + "y" * 200}),
+        ]) + "\n", encoding="utf-8")
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u", "role": "user", "text": "Prompt"},
+            {"id": "a", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        self.g.save(s)
+
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [1])
+
+        # Truncate file (st_size < saved offset) -> cursor resets to 0 and rebuilds
+        transcript.write_text(
+            json.dumps({"step_index": 10, "type": "PLANNER_RESPONSE", "content": "After truncate"}) + "\n",
+            encoding="utf-8",
+        )
+        s["messages"][-1]["steps"] = []
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [10])
+        old_ino = self.g.transcript_state[s["id"]]["ino"]
+
+        # Atomic inode replacement with a larger file -> cursor resets to 0 and rebuilds
+        replacement = logs_dir / "transcript.jsonl.tmp"
+        replacement.write_text(
+            json.dumps({"step_index": 20, "type": "PLANNER_RESPONSE", "content": "After inode replace " + "z" * 300}) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(replacement, transcript)
+        self.assertNotEqual(transcript.stat().st_ino, old_ino)
+        s["messages"][-1]["steps"] = []
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [20])
+        self.assertEqual(self.g.transcript_state[s["id"]]["ino"], transcript.stat().st_ino)
+
+        # Deleting session evicts transcript_state entry
+        self.assertIn(s["id"], self.g.transcript_state)
+        self.g.delete(s["id"])
+        self.assertNotIn(s["id"], self.g.transcript_state)
+
+    def test_transcript_full_out_of_order_flushes(self):
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript_full = logs_dir / "transcript_full.jsonl"
+
+        transcript.write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Prompt"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "short1...",
+                "content": "Step 1",
+                "truncated_fields": ["thinking"],
+            }),
+        ]) + "\n", encoding="utf-8")
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u", "role": "user", "text": "Prompt"},
+            {"id": "a", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        self.g.save(s)
+
+        # Sync before transcript_full.jsonl exists: step 1 gets truncated thinking, stays pending
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual(s["messages"][-1]["steps"][0]["thinking"], "short1...")
+        self.assertIn((1, "PLANNER_RESPONSE"), self.g.transcript_state[s["id"]]["pending_truncated"])
+
+        # Delayed flush to transcript_full.jsonl without changing transcript.jsonl
+        transcript_full.write_text(json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "thinking": "Full delayed thinking 1",
+            "content": "Step 1",
+        }) + "\n", encoding="utf-8")
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertEqual(s["messages"][-1]["steps"][0]["thinking"], "Full delayed thinking 1")
+        self.assertEqual(self.g.transcript_state[s["id"]]["pending_truncated"], {})
+
+        # Out-of-order flush: step 2 arrives truncated in transcript.jsonl, while transcript_full.jsonl flushes step 3 first
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "short2...",
+                "content": "Step 2",
+                "truncated_fields": ["thinking"],
+            }) + "\n")
+        with transcript_full.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Full early thinking 3",
+                "content": "Step 3",
+            }) + "\n")
+        self.assertTrue(self.g.sync_transcript(s))
+        self.assertIn((2, "PLANNER_RESPONSE"), self.g.transcript_state[s["id"]]["pending_truncated"])
+
+        # Now step 3 arrives in transcript.jsonl and step 2 is flushed to transcript_full.jsonl
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "short3...",
+                "content": "Step 3",
+                "truncated_fields": ["thinking"],
+            }) + "\n")
+        with transcript_full.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Full out-of-order thinking 2",
+                "content": "Step 2",
+            }) + "\n")
+        self.assertTrue(self.g.sync_transcript(s))
+        by_idx = {st["index"]: st for st in s["messages"][-1]["steps"]}
+        self.assertEqual(by_idx[2]["thinking"], "Full out-of-order thinking 2")
+        self.assertEqual(by_idx[3]["thinking"], "Full early thinking 3")
+        self.assertEqual(self.g.transcript_state[s["id"]]["pending_truncated"], {})
+
+    def test_historical_truncated_record_does_not_reread_earlier_bytes(self):
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript_full = logs_dir / "transcript_full.jsonl"
+
+        transcript.write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Old turn"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "old truncated...",
+                "content": "Old reply",
+                "truncated_fields": ["thinking"],
+            }),
+            json.dumps({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Active turn"}),
+            json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "thinking": "t3", "content": "Active step 3"}),
+        ]) + "\n", encoding="utf-8")
+        transcript_full.write_text(json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "thinking": "Historical full thinking " + ("x" * 20000),
+            "content": "Old reply",
+        }) + "\n", encoding="utf-8")
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u", "role": "user", "text": "Active turn"},
+            {"id": "a", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        self.g.save(s)
+
+        reads = []
+        orig_read = self.g._read_jsonl_incremental
+
+        def spy_read(path, offset, max_bytes):
+            reads.append((path.name, offset))
+            return orig_read(path, offset, max_bytes)
+
+        self.g._read_jsonl_incremental = spy_read
+        try:
+            # First sync reads transcript.jsonl from 0, skips transcript_full.jsonl because historical turn was cleared
+            self.assertTrue(self.g.sync_transcript(s))
+            self.assertEqual(reads, [("transcript.jsonl", 0)])
+            saved_offset = self.g.transcript_state[s["id"]]["offset"]
+            self.assertGreater(saved_offset, 0)
+
+            # Append new active-turn step: must read ONLY from saved_offset and never touch transcript_full.jsonl
+            reads.clear()
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "thinking": "t4", "content": "Active step 4"}) + "\n")
+            self.assertTrue(self.g.sync_transcript(s))
+            self.assertEqual(reads, [("transcript.jsonl", saved_offset)])
+            self.assertEqual([st["index"] for st in s["messages"][-1]["steps"]], [3, 4])
+        finally:
+            self.g._read_jsonl_incremental = orig_read
+
+    def test_step_count_scaling_linear_merge(self):
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+
+        step_count = 250
+        lines = [json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Big turn"})]
+        for idx in range(1, step_count + 1):
+            lines.append(json.dumps({
+                "step_index": idx,
+                "type": "PLANNER_RESPONSE",
+                "thinking": f"Thought {idx}",
+                "content": f"Reply {idx}",
+            }))
+        transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u", "role": "user", "text": "Big turn"},
+            {
+                "id": "a",
+                "role": "assistant",
+                "text": "",
+                "steps": [{"index": idx, "text": f"Reply {idx}"} for idx in range(1, step_count + 1)],
+                "tools": [],
+            },
+        ]
+        self.g.save(s)
+
+        t0 = time.perf_counter()
+        self.assertTrue(self.g.sync_transcript(s))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        steps = s["messages"][-1]["steps"]
+        self.assertEqual(len(steps), step_count)
+        self.assertEqual([st["index"] for st in steps], list(range(1, step_count + 1)))
+        self.assertEqual(steps[-1]["thinking"], f"Thought {step_count}")
+        self.assertLess(elapsed_ms, 200.0)
+
 
 if __name__ == "__main__":
     unittest.main()
