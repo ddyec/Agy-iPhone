@@ -51,13 +51,13 @@ private enum AGYRelativeTime {
 }
 
 @main struct AGYApp: App {
-    @StateObject private var store = AGYStore()
+    @State private var store = AGYStore()
     @StateObject private var downloader = AGYDownloadCoordinator()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             AGYRoot(downloader: downloader)
-                .environmentObject(store)
+                .environment(store)
                 .environment(\.openURL, downloader.openURLAction)
                 .tint(NativeTheme.accent)
                 .onAppear { downloader.bind(store) }
@@ -88,8 +88,9 @@ struct AGYRoot: View {
 }
 
 private struct AGYRootContent: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     var body: some View {
+        @Bindable var store = store
         Group {
             if store.connected {
                 TabView(selection: $store.tab) {
@@ -102,12 +103,12 @@ private struct AGYRootContent: View {
         }
         .environment(\.nativeMediaAPI, store.api)
         .environment(\.nativeWorkspace, store.cwd)
-        .environment(\.nativeSessionID, store.selected?.id ?? "")
+        .environment(\.nativeSessionID, store.selectedSessionID ?? "")
     }
 }
 
 struct AGYConnection: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @State private var address = "https://agy.yectech.uk"
     @State private var key = ""
     @State private var visible = false
@@ -212,7 +213,7 @@ struct AGYConnection: View {
 }
 
 struct AGYChat: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @State private var showConfiguration = false
     @AppStorage("nativeOutputMode") private var outputMode = NativeOutputMode.steps.rawValue
     @State private var showFiles = false
@@ -226,22 +227,23 @@ struct AGYChat: View {
     }
 
     private var homeModelSummary: String {
-        store.modelSummary(for: store.selected == nil ? store.model : store.homeConfig.model)
+        store.modelSummary(for: store.selectedSessionID == nil ? store.model : store.homeConfig.model)
     }
 
     private var homeCwd: String {
-        store.selected == nil ? store.cwd : store.homeConfig.workspace
+        store.selectedSessionID == nil ? store.cwd : store.homeConfig.workspace
     }
 
     private var homeMode: String {
-        store.selected == nil ? store.mode : store.homeConfig.mode
+        store.selectedSessionID == nil ? store.mode : store.homeConfig.mode
     }
 
     private var homeApprovalMode: String {
-        store.selected == nil ? store.approvalMode : store.homeConfig.approvalMode
+        store.selectedSessionID == nil ? store.approvalMode : store.homeConfig.approvalMode
     }
 
     var body: some View {
+        @Bindable var store = store
         NavigationStack(path: $store.chatPath) {
             homeScreen
                 .navigationDestination(for: String.self) { sessionID in
@@ -288,7 +290,7 @@ struct AGYChat: View {
                 modelSummary: homeModelSummary,
                 mode: homeMode,
                 approvalMode: homeApprovalMode,
-                error: store.selected == nil ? store.error : nil,
+                error: store.selectedSessionID == nil ? store.error : nil,
                 pendingSessionID: store.pending?.sessionID,
                 busy: store.busy,
                 onSelectPrompt: { prompt in
@@ -379,7 +381,7 @@ struct AGYChat: View {
 }
 
 private struct AGYConversationScreen: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     let sessionID: String
     @Binding var outputMode: String
     let onOpenConfiguration: () -> Void
@@ -653,7 +655,7 @@ private struct NativeInteractivePopConfigurator: UIViewRepresentable {
 }
 
 private struct AGYComposerDock: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @Binding var focused: Bool
     @Binding var outputMode: String
     let activeInbox: [AGYInboxItem]
@@ -1573,7 +1575,7 @@ private struct AGYPendingBanner: View {
 enum AGYAttachmentPicker: String, Identifiable { case photos, files; var id: String { rawValue } }
 
 struct AGYConfiguration: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -1660,7 +1662,7 @@ struct AGYConfiguration: View {
 
 struct AGYApprovalCard: View {
     let request: AGYApproval
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1703,7 +1705,7 @@ struct AGYApprovalCard: View {
 }
 
 struct AGYHistory: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @State private var search = ""
     @State private var renaming: AGYSession?
     @State private var newName = ""
@@ -1728,7 +1730,7 @@ struct AGYHistory: View {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 5) {
                                         HStack(spacing: 6) {
-                                            if store.selected?.id == s.id {
+                                            if store.selectedSessionID == s.id {
                                                 Circle().fill(NativeTheme.accent).frame(width: 7, height: 7)
                                             }
                                             Text(s.name)
@@ -1788,7 +1790,7 @@ struct AGYHistory: View {
 }
 
 struct AGYSettings: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @State private var disconnect = false
     @AppStorage("nativeOutputMode") private var settingsOutputMode = NativeOutputMode.original.rawValue
     var body: some View {
@@ -1841,7 +1843,7 @@ struct AGYSettings: View {
 
 struct AGYLiveActivitySettings: View {
     @ObservedObject var activity: AGYLiveActivity
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     var body: some View {
         Section("锁屏与灵动岛") {
             Toggle("任务实时活动", isOn: $activity.enabled)

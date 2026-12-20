@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AGYLimitsView: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     var body: some View {
         List {
             if let limits = store.limits {

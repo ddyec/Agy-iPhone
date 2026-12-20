@@ -2,7 +2,7 @@ import SwiftUI
 import PhotosUI
 
 struct AGYFiles: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     var picking = false
     @State private var scope = "workspace"
@@ -18,7 +18,7 @@ struct AGYFiles: View {
     @State private var preview: PreviewDocument?
     @State private var picker: AGYAttachmentPicker?
     @State private var requestID = UUID()
-    private var context: String { store.accountProfile + ":" + (store.selected?.id ?? "new") + ":" + store.cwd }
+    private var context: String { store.accountProfile + ":" + (store.selectedSessionID ?? "new") + ":" + store.cwd }
     private var visible: [AGYFileEntry] {
         (listing?.entries ?? []).filter {
             (showHidden || !$0.name.hasPrefix(".")) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
@@ -144,7 +144,7 @@ struct AGYFiles: View {
         defer { if requestID == token { loading = false } }
         do {
             let result: AGYFileListing
-            if let sid = store.selected?.id {
+            if let sid = store.selectedSessionID {
                 result = try await api.json("sessions/\(sid)/entries", query: ["scope": source, "path": folder])
             } else if source == "workspace" {
                 result = try await api.json("workspace", query: ["cwd": store.cwd, "path": folder])
@@ -163,7 +163,7 @@ struct AGYFiles: View {
         do {
             let sid = try await store.prepareFileSession()
             let result = try await api.download(entry.path, sessionID: sid, name: entry.name)
-            guard original == store.accountProfile, store.selected?.id == sid else { return }
+            guard original == store.accountProfile, store.selectedSessionID == sid else { return }
             preview = PreviewDocument(url: result)
         } catch { issue = error.localizedDescription }
     }
@@ -183,14 +183,14 @@ struct AGYFiles: View {
         do {
             let sid = try await store.prepareFileSession()
             for index in 0..<count {
-                guard original == store.accountProfile, store.selected?.id == sid else { throw CancellationError() }
+                guard original == store.accountProfile, store.selectedSessionID == sid else { throw CancellationError() }
                 status = "正在上传 \(index + 1)/\(count)"
                 let attachment = try await read(index)
-                guard original == store.accountProfile, store.selected?.id == sid else { throw CancellationError() }
+                guard original == store.accountProfile, store.selectedSessionID == sid else { throw CancellationError() }
                 let _ = try await api.upload(attachment, sessionID: sid)
                 completed += 1
             }
-            guard original == store.accountProfile, store.selected?.id == sid else { return }
+            guard original == store.accountProfile, store.selectedSessionID == sid else { return }
             scope = "uploads"; path = ""; await load()
         } catch {
             if original == store.accountProfile { scope = "uploads"; path = ""; await load(); issue = "已上传 \(completed)/\(count) 个文件。" + error.localizedDescription }
@@ -199,7 +199,7 @@ struct AGYFiles: View {
 }
 
 struct AGYWorkspacePicker: View {
-    @EnvironmentObject private var store: AGYStore
+    @Environment(AGYStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var root = ""
     @State private var path = ""
@@ -214,10 +214,10 @@ struct AGYWorkspacePicker: View {
             Text(path.isEmpty ? "工作区" : path + "/").font(.caption).foregroundStyle(.secondary)
             if !path.isEmpty { Button("上一级") { path = path.split(separator: "/").dropLast().joined(separator: "/"); Task { await load() } } }
             Button("使用此文件夹") {
-                guard let listing, store.selected == nil else { return }
+                guard let listing, store.selectedSessionID == nil else { return }
                 store.chooseWorkspace(URL(fileURLWithPath: listing.root).appendingPathComponent(listing.path).path)
                 dismiss()
-            }.disabled(listing == nil || store.selected != nil)
+            }.disabled(listing == nil || store.selectedSessionID != nil)
             if let issue { Text(issue).foregroundStyle(.red); Button("重试") { Task { await load() } } }
             ForEach((listing?.entries ?? []).filter(\.directory)) { entry in
                 Button { path = [path, entry.name].filter { !$0.isEmpty }.joined(separator: "/"); Task { await load() } } label: {

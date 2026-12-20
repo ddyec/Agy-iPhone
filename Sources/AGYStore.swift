@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import PhotosUI
 import UIKit
 import ImageIO
@@ -26,14 +27,19 @@ struct AGYDraftAttachment: Identifiable {
     }
 }
 
-@MainActor final class AGYStore: ObservableObject {
-    @Published var tab = 0
-    @Published var chatPath: [String] = []
-    @Published var connected = false
-    @Published var busy = false
-    @Published var sessions: [AGYSession] = []
-    @Published var selected: AGYSession? {
+@MainActor @Observable final class AGYStore {
+    var tab = 0
+    var chatPath: [String] = []
+    var connected = false
+    var busy = false
+    var sessions: [AGYSession] = []
+    private(set) var selectedSessionID: String?
+    var selected: AGYSession? {
         didSet {
+            let nextID = selected?.id
+            if selectedSessionID != nextID {
+                selectedSessionID = nextID
+            }
             rebuildPresentationCache()
             updateLiveActivity()
         }
@@ -41,59 +47,60 @@ struct AGYDraftAttachment: Identifiable {
     private var presentationCache = NativeConversationPresentationCache()
     var cachedPresentedMessages: [ChatMessage] { presentationCache.presentedMessages }
     var cachedTurns: [NativeConversationTurn] { presentationCache.turns }
-    @Published private(set) var homeConfig = AGYConfigurationMemory(model: "", approvalMode: "review", mode: "plan", workspace: "")
-    @Published var models: [AGYModel] = []
-    @Published var families: [AGYModelFamily] = []
-    @Published var approvalMode = "review"
-    @Published var queueReady = false
-    @Published var steeringReady = false
-    @Published var fileBrowserReady = false
-    @Published var gatewayReady = false
-    @Published var approvalBusy = false
-    @Published var accountProfile = ""
-    @Published var roots: [String] = []
-    @Published var cwd = ""
-    @Published var model = ""
-    @Published var mode = "plan"
+    private(set) var homeConfig = AGYConfigurationMemory(model: "", approvalMode: "review", mode: "plan", workspace: "")
+    var models: [AGYModel] = []
+    var families: [AGYModelFamily] = []
+    var approvalMode = "review"
+    var queueReady = false
+    var steeringReady = false
+    var fileBrowserReady = false
+    var gatewayReady = false
+    var approvalBusy = false
+    var accountProfile = ""
+    var roots: [String] = []
+    var cwd = ""
+    var model = ""
+    var mode = "plan"
     let composer = AGYComposerState()
     var draft: String {
         get { composer.text }
         set { composer.setText(newValue) }
     }
-    @Published var error: String?
-    @Published var connection = "尚未连接"
-    @Published var pending: PendingSend?
-    @Published var attachments: [AGYDraftAttachment] = []
-    @Published var references: [AGYFileEntry] = []
-    @Published var importing = false
-    @Published var uploadProgress = ""
-    @Published var limits: AGYLimits?
-    @Published var limitsLoading = false
-    @Published var limitsError: String?
-    @Published var modelsLoading = false
-    private(set) var attachmentContext = UUID()
+    var error: String?
+    var connection = "尚未连接"
+    private(set) var storedURL = ""
+    var pending: PendingSend?
+    var attachments: [AGYDraftAttachment] = []
+    var references: [AGYFileEntry] = []
+    var importing = false
+    var uploadProgress = ""
+    var limits: AGYLimits?
+    var limitsLoading = false
+    var limitsError: String?
+    var modelsLoading = false
+    @ObservationIgnored private(set) var attachmentContext = UUID()
     private(set) var api: AGYAPI?
     let cache: NativeCache
     let liveActivity = AGYLiveActivity()
-    private var streamTask: Task<Void, Never>?
-    private var heartbeatTask: Task<Void, Never>?
-    private var draftSaveTask: Task<Void, Never>?
-    private var streamFlushTask: Task<Void, Never>?
-    private var initialHydrationTask: Task<Void, Never>?
-    private var cacheHydrationTask: Task<Void, Never>?
-    private var pendingStreamSnapshot: AGYSession?
-    private var lastStreamApplyTime: ContinuousClock.Instant?
-    private var lastStreamEventAt: ContinuousClock.Instant?
-    private var backgroundDeadline: Task<Void, Never>?
-    private var backgroundID: UIBackgroundTaskIdentifier = .invalid
-    private var epoch = UUID()
-    private var selectionEpoch = UUID()
-    private var draftEpoch = UUID()
-    private var sessionsGeneration = 0
-    private var networkSnapshotEpoch: UUID?
-    private var foreground = true
-    private var configurationScope = ""
-    private var defaultModel = ""
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var streamFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var initialHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingStreamSnapshot: AGYSession?
+    @ObservationIgnored private var lastStreamApplyTime: ContinuousClock.Instant?
+    @ObservationIgnored private var lastStreamEventAt: ContinuousClock.Instant?
+    @ObservationIgnored private var backgroundDeadline: Task<Void, Never>?
+    @ObservationIgnored private var backgroundID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var epoch = UUID()
+    @ObservationIgnored private var selectionEpoch = UUID()
+    @ObservationIgnored private var draftEpoch = UUID()
+    @ObservationIgnored private var sessionsGeneration = 0
+    @ObservationIgnored private var networkSnapshotEpoch: UUID?
+    @ObservationIgnored private var foreground = true
+    @ObservationIgnored private var configurationScope = ""
+    @ObservationIgnored private var defaultModel = ""
     struct PendingSend: Codable {
         let sessionID: String
         let requestID: String
@@ -123,16 +130,13 @@ struct AGYDraftAttachment: Identifiable {
         presentationCache.update(session: selected)
     }
     var draftKey: String { "draft-" + (selected?.id ?? "new") }
-    var storedURL: String {
-        guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return "" }
-        return c.url.absoluteString
-    }
     init(cache: NativeCache? = nil) {
         self.cache = cache ?? NativeCache()
         if !UserDefaults.standard.bool(forKey: "nativeTimelineV2") {
             UserDefaults.standard.set(NativeOutputMode.steps.rawValue, forKey: "nativeOutputMode")
             UserDefaults.standard.set(true, forKey: "nativeTimelineV2")
         }
+        storedURL = AGYConnectionURLCache.load(read: SecureStore.read)
         if let data = SecureStore.read("pending-send") { pending = try? JSONDecoder().decode(PendingSend.self, from: data) }
         hydrateInitialCache()
     }
@@ -240,6 +244,7 @@ struct AGYDraftAttachment: Identifiable {
             }
             guard epoch == token else { return }
             guard SecureStore.write(try JSONEncoder().encode(credentials), account: "connection") else { throw AGYError.message("无法将连接信息保存到钥匙串") }
+            storedURL = credentials.url.absoluteString
             connected = true; connection = "已就绪"
             if !gatewayReady { error = "请先部署本包新版后端并完成独立账号登录，才能使用模型/思考强度与原生审批。历史仍可查看。" }
             await reload()
@@ -651,7 +656,10 @@ struct AGYDraftAttachment: Identifiable {
         } else {
             cache.write(snapshot, key: "session-" + id)
         }
-        connection = snapshot.approvals?.isEmpty == false ? "等待你审批" : snapshot.running ? "AGY 正在运行" : "已就绪"
+        let nextConnection = AGYStreamSnapshotPolicy.connectionStatus(for: snapshot)
+        if connection != nextConnection {
+            connection = nextConnection
+        }
         lastStreamApplyTime = .now
     }
 
@@ -811,7 +819,7 @@ struct AGYDraftAttachment: Identifiable {
         liveActivity.clear(); heartbeatTask?.cancel(); endBackgroundTime()
         initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); networkSnapshotEpoch = nil; sessionsGeneration &+= 1
         epoch = UUID(); selectionEpoch = UUID(); cancelStreaming(); api?.invalidate(); api = nil
-        SecureStore.delete("connection"); SecureStore.delete("pending-send"); pending = nil
+        SecureStore.delete("connection"); SecureStore.delete("pending-send"); storedURL = ""; pending = nil
         connected = false; busy = false; sessions = []; selected = nil; chatPath = []; draft = ""; saveDraft(); error = nil; connection = "尚未连接"
         attachmentContext = UUID(); attachments = []; references = []; importing = false; uploadProgress = ""; limits = nil; limitsLoading = false; modelsLoading = false
         cache.clear(); queueReady = false; steeringReady = false; configurationScope = ""; defaultModel = ""; fileBrowserReady = false; gatewayReady = false; families = []; accountProfile = ""; UserDefaults.standard.removeObject(forKey: "activeAccountProfile")
