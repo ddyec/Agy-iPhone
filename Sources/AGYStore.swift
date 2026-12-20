@@ -73,12 +73,14 @@ struct AGYDraftAttachment: Identifiable {
     @Published var modelsLoading = false
     private(set) var attachmentContext = UUID()
     private(set) var api: AGYAPI?
-    let cache = NativeCache()
+    let cache: NativeCache
     let liveActivity = AGYLiveActivity()
     private var streamTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var draftSaveTask: Task<Void, Never>?
     private var streamFlushTask: Task<Void, Never>?
+    private var initialHydrationTask: Task<Void, Never>?
+    private var cacheHydrationTask: Task<Void, Never>?
     private var pendingStreamSnapshot: AGYSession?
     private var lastStreamApplyTime: ContinuousClock.Instant?
     private var lastStreamEventAt: ContinuousClock.Instant?
@@ -86,6 +88,9 @@ struct AGYDraftAttachment: Identifiable {
     private var backgroundID: UIBackgroundTaskIdentifier = .invalid
     private var epoch = UUID()
     private var selectionEpoch = UUID()
+    private var draftEpoch = UUID()
+    private var sessionsGeneration = 0
+    private var networkSnapshotEpoch: UUID?
     private var foreground = true
     private var configurationScope = ""
     private var defaultModel = ""
@@ -122,15 +127,56 @@ struct AGYDraftAttachment: Identifiable {
         guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return "" }
         return c.url.absoluteString
     }
-    init() {
+    init(cache: NativeCache? = nil) {
+        self.cache = cache ?? NativeCache()
         if !UserDefaults.standard.bool(forKey: "nativeTimelineV2") {
             UserDefaults.standard.set(NativeOutputMode.steps.rawValue, forKey: "nativeOutputMode")
             UserDefaults.standard.set(true, forKey: "nativeTimelineV2")
         }
-        draft = cache.read("draft-new", as: String.self) ?? ""
-        references = cache.read("references-draft-new", as: [AGYFileEntry].self) ?? []
-        sessions = cache.read("sessions", as: [AGYSession].self) ?? []
         if let data = SecureStore.read("pending-send") { pending = try? JSONDecoder().decode(PendingSend.self, from: data) }
+        hydrateInitialCache()
+    }
+    private func hydrateInitialCache() {
+        initialHydrationTask?.cancel()
+        let account = epoch
+        let selection = selectionEpoch
+        let draftToken = draftEpoch
+        let sessionsGen = sessionsGeneration
+        initialHydrationTask = Task { [weak self] in
+            guard let self else { return }
+            async let savedDraft = self.cache.readAsync("draft-new", as: String.self)
+            async let savedRefs = self.cache.readAsync("references-draft-new", as: [AGYFileEntry].self)
+            async let savedSessions = self.cache.readAsync("sessions", as: [AGYSession].self)
+            let (loadedDraft, loadedRefs, loadedSessions) = await (savedDraft, savedRefs, savedSessions)
+            guard !Task.isCancelled, self.epoch == account else { return }
+            if self.sessionsGeneration == sessionsGen, self.sessions.isEmpty, let loadedSessions, !loadedSessions.isEmpty {
+                self.sessions = loadedSessions
+            }
+            guard self.selectionEpoch == selection, self.selected == nil, self.draftEpoch == draftToken else { return }
+            if !self.composer.hasContent && self.draft.isEmpty, let loadedDraft, !loadedDraft.isEmpty {
+                self.draft = loadedDraft
+            }
+            if self.references.isEmpty, let loadedRefs, !loadedRefs.isEmpty {
+                self.references = loadedRefs
+            }
+        }
+    }
+    private func hydrateDraftAndReferences(key: String, selection: UUID, account: UUID) {
+        cacheHydrationTask?.cancel()
+        let draftToken = draftEpoch
+        cacheHydrationTask = Task { [weak self] in
+            guard let self else { return }
+            async let savedDraft = self.cache.readAsync(key, as: String.self)
+            async let savedRefs = self.cache.readAsync("references-" + key, as: [AGYFileEntry].self)
+            let (loadedDraft, loadedRefs) = await (savedDraft, savedRefs)
+            guard !Task.isCancelled, self.epoch == account, self.selectionEpoch == selection, self.draftEpoch == draftToken else { return }
+            if !self.composer.hasContent && self.draft.isEmpty, let loadedDraft, !loadedDraft.isEmpty {
+                self.draft = loadedDraft
+            }
+            if self.references.isEmpty, let loadedRefs, !loadedRefs.isEmpty {
+                self.references = loadedRefs
+            }
+        }
     }
     var liveScope: String { AGYLiveActivity.scope(configurationScope) }
     func updateLiveActivity() {
@@ -150,6 +196,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     func connect(_ credentials: AGYCredentials) async {
         epoch = UUID(); let token = epoch
+        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); networkSnapshotEpoch = nil
         heartbeatTask?.cancel(); endBackgroundTime()
         cancelStreaming(); api?.invalidate()
         let client = AGYAPI(credentials: credentials)
@@ -169,9 +216,13 @@ struct AGYDraftAttachment: Identifiable {
             let profile = credentials.url.absoluteString + "#" + (status.accountProfile ?? "legacy")
             if UserDefaults.standard.string(forKey: "activeAccountProfile") != profile {
                 liveActivity.clear()
+                sessionsGeneration &+= 1
+                draftEpoch = UUID()
                 cache.clear(); sessions = []; selected = nil; chatPath = []; draft = ""; attachments = []; references = []; pending = nil; limits = nil
                 SecureStore.delete("pending-send"); attachmentContext = UUID()
                 UserDefaults.standard.removeObject(forKey: "draft")
+            } else {
+                hydrateInitialCache()
             }
             accountProfile = status.accountProfile ?? "legacy"
             UserDefaults.standard.set(profile, forKey: "activeAccountProfile")
@@ -202,34 +253,49 @@ struct AGYDraftAttachment: Identifiable {
         do {
             let reply: AGYSessions = try await api.json("sessions")
             guard epoch == token else { return }
+            sessionsGeneration &+= 1
             sessions = reply.sessions
             cache.write(sessions, key: "sessions")
         } catch { if epoch == token { self.error = error.localizedDescription } }
     }
     func select(_ id: String, enterConversation: Bool = true) async {
         let switching = selected?.id != id
-        var loadedDraft = !switching
         if switching {
             saveDraft()
             attachmentContext = UUID(); attachments = []; references = []; importing = false
         }
         if enterConversation && chatPath != [id] { chatPath = [id] }
         selectionEpoch = UUID(); let token = selectionEpoch, account = epoch
+        cacheHydrationTask?.cancel()
         cancelStreaming(); heartbeatTask?.cancel()
         guard let api else { return }
         busy = true; error = nil
         if switching {
-            if let cached = cache.read("session-" + id, as: AGYSession.self) {
-                selected = cached; cwd = cached.cwd; model = cached.model; mode = cached.mode
-                approvalMode = cached.approvalMode ?? "legacy"
-                connection = "显示本机缓存"
-                draft = cache.read(draftKey, as: String.self) ?? ""
-                references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []
-                loadedDraft = true
-            } else {
-                selected = nil
-                draft = ""
-                references = []
+            selected = nil
+            draft = ""
+            references = []
+            let targetDraftKey = "draft-" + id
+            let draftToken = draftEpoch
+            cacheHydrationTask = Task { [weak self] in
+                guard let self else { return }
+                async let cachedSession = self.cache.readAsync("session-" + id, as: AGYSession.self)
+                async let cachedDraft = self.cache.readAsync(targetDraftKey, as: String.self)
+                async let cachedRefs = self.cache.readAsync("references-" + targetDraftKey, as: [AGYFileEntry].self)
+                let (loadedSession, loadedDraft, loadedRefs) = await (cachedSession, cachedDraft, cachedRefs)
+                guard !Task.isCancelled, self.selectionEpoch == token, self.epoch == account else { return }
+                if self.networkSnapshotEpoch != token, let cached = loadedSession {
+                    self.selected = cached; self.cwd = cached.cwd; self.model = cached.model; self.mode = cached.mode
+                    self.approvalMode = cached.approvalMode ?? "legacy"
+                    self.connection = "显示本机缓存"
+                }
+                if self.draftEpoch == draftToken {
+                    if !self.composer.hasContent && self.draft.isEmpty, let loadedDraft, !loadedDraft.isEmpty {
+                        self.draft = loadedDraft
+                    }
+                    if self.references.isEmpty, let loadedRefs, !loadedRefs.isEmpty {
+                        self.references = loadedRefs
+                    }
+                }
             }
         }
         defer { if selectionEpoch == token { busy = false } }
@@ -239,12 +305,9 @@ struct AGYDraftAttachment: Identifiable {
                 : try await api.sessionSnapshot(id, sinceRevision: selected?.revision)
             guard token == selectionEpoch, epoch == account else { return }
             if let s = fetched {
+                networkSnapshotEpoch = token
                 selected = s; cwd = s.cwd; model = s.model; mode = s.mode
                 approvalMode = s.approvalMode ?? "legacy"
-                if !loadedDraft {
-                    draft = cache.read(draftKey, as: String.self) ?? ""
-                    references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []
-                }
                 cache.write(s, key: "session-" + id)
                 reconcilePending(s)
             }
@@ -256,6 +319,7 @@ struct AGYDraftAttachment: Identifiable {
         guard selected != nil || busy || error != nil else { return }
         if selected != nil { saveDraft() }
         selectionEpoch = UUID()
+        cacheHydrationTask?.cancel()
         cancelStreaming()
         heartbeatTask?.cancel()
         endBackgroundTime()
@@ -265,20 +329,22 @@ struct AGYDraftAttachment: Identifiable {
         uploadProgress = ""
         connection = "已就绪"
         restoreConfiguration()
-        draft = cache.read(draftKey, as: String.self) ?? ""
+        draft = ""
         attachmentContext = UUID()
         attachments = []
-        references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []
+        references = []
         importing = false
+        hydrateDraftAndReferences(key: draftKey, selection: selectionEpoch, account: epoch)
         Task { await reload() }
     }
     func newConversation() {
         guard pending == nil else { error = "请先核对上一条发送结果。"; return }
         composer.dismissKeyboard()
-        saveDraft(); selectionEpoch = UUID(); cancelStreaming(); heartbeatTask?.cancel(); endBackgroundTime(); selected = nil; busy = false; error = nil; uploadProgress = ""; connection = "已就绪"
+        saveDraft(); selectionEpoch = UUID(); cacheHydrationTask?.cancel(); cancelStreaming(); heartbeatTask?.cancel(); endBackgroundTime(); selected = nil; busy = false; error = nil; uploadProgress = ""; connection = "已就绪"
         restoreConfiguration()
-        draft = cache.read(draftKey, as: String.self) ?? ""
-        attachmentContext = UUID(); attachments = []; references = cache.read("references-" + draftKey, as: [AGYFileEntry].self) ?? []; importing = false
+        draft = ""
+        attachmentContext = UUID(); attachments = []; references = []; importing = false
+        hydrateDraftAndReferences(key: draftKey, selection: selectionEpoch, account: epoch)
         if !chatPath.isEmpty { chatPath = [] }
     }
     private func restoreConfiguration() {
@@ -723,6 +789,7 @@ struct AGYDraftAttachment: Identifiable {
         }
     }
     func saveDraft(debounced: Bool = false) {
+        draftEpoch = UUID()
         draftSaveTask?.cancel()
         if !debounced { composer.flushActiveInput() }
         let currentDraft = draft
@@ -742,6 +809,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     func disconnect() {
         liveActivity.clear(); heartbeatTask?.cancel(); endBackgroundTime()
+        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); networkSnapshotEpoch = nil; sessionsGeneration &+= 1
         epoch = UUID(); selectionEpoch = UUID(); cancelStreaming(); api?.invalidate(); api = nil
         SecureStore.delete("connection"); SecureStore.delete("pending-send"); pending = nil
         connected = false; busy = false; sessions = []; selected = nil; chatPath = []; draft = ""; saveDraft(); error = nil; connection = "尚未连接"

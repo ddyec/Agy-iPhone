@@ -24,6 +24,8 @@ xcrun swiftc -parse-as-library Sources/AGYConfigurationMemory.swift Tests/AGYCon
 build/configuration
 xcrun swiftc -parse-as-library Sources/NativeLocalFileStore.swift Tests/NativeLocalFileStoreTests.swift -o build/local-files
 build/local-files
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeCache.swift Tests/NativeCacheTests.swift -o build/cache
+build/cache
 xcrun swiftc -parse-as-library Sources/NativeMediaPreviewCache.swift Sources/NativeLocalFileStore.swift Tests/NativeMediaPreviewCacheTests.swift -o build/media-preview-cache
 build/media-preview-cache
 xcrun swiftc -parse-as-library Shared/AGYActivityState.swift Sources/AGYActivityRefreshPolicy.swift Tests/AGYActivityPolicyTests.swift -o build/activity
