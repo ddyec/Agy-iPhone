@@ -30,4 +30,6 @@ xcrun swiftc -parse-as-library Sources/NativeMediaPreviewCache.swift Sources/Nat
 build/media-preview-cache
 xcrun swiftc -parse-as-library Shared/AGYActivityState.swift Sources/AGYActivityRefreshPolicy.swift Tests/AGYActivityPolicyTests.swift -o build/activity
 build/activity
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/AGYStoreObservationSupport.swift Tests/AGYStoreObservationTests.swift -o build/store-observation
+build/store-observation
 echo "Local executable checks passed; use bash scripts/package.sh for the separate iPhone archive. No Actions are invoked."
