@@ -1709,63 +1709,55 @@ struct AGYHistory: View {
     @State private var newName = ""
     @State private var deleting: AGYSession?
 
-    private static let isoFormatter = ISO8601DateFormatter()
-
     private var filtered: [AGYSession] {
         store.sessions.filter { search.isEmpty || $0.name.localizedStandardContains(search) || $0.cwd.localizedStandardContains(search) }
-    }
-    private var groups: [NativeSessionHistory.Group] {
-        let rows = filtered.map { PiSession(id: $0.id, cwd: $0.cwd, name: $0.name, firstMessage: nil, modified: Self.isoFormatter.string(from: Date(timeIntervalSince1970: $0.modified)), relation: nil) }
-        return NativeSessionHistory.groups(rows)
     }
 
     var body: some View {
         let list = filtered
-        let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        let groups = NativeSessionHistory.groups(list, id: \.id) { Date(timeIntervalSince1970: $0.modified) }
         NavigationStack {
             List {
                 ForEach(groups) { group in
                     Section(group.title) {
-                        ForEach(group.sessions) { entry in
-                            if let s = byID[entry.id] {
-                                Button {
-                                    store.tab = 0
-                                    Task { await store.select(s.id) }
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            HStack(spacing: 6) {
-                                                if store.selected?.id == s.id {
-                                                    Circle().fill(NativeTheme.accent).frame(width: 7, height: 7)
-                                                }
-                                                Text(s.name)
-                                                    .font(.body.weight(.medium))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(2)
-                                                if s.running { ProgressView().controlSize(.mini) }
+                        ForEach(group.sessions) { s in
+                            Button {
+                                store.tab = 0
+                                Task { await store.select(s.id) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 6) {
+                                            if store.selected?.id == s.id {
+                                                Circle().fill(NativeTheme.accent).frame(width: 7, height: 7)
                                             }
-                                            HStack(spacing: 6) {
-                                                Image(systemName: "folder")
-                                                    .font(.caption2)
-                                                Text(URL(fileURLWithPath: s.cwd).lastPathComponent)
-                                                Text("·")
-                                                Text(AGYRelativeTime.format(s.modified))
-                                            }
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                            Text(s.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(2)
+                                            if s.running { ProgressView().controlSize(.mini) }
                                         }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "folder")
+                                                .font(.caption2)
+                                            Text(URL(fileURLWithPath: s.cwd).lastPathComponent)
+                                            Text("·")
+                                            Text(AGYRelativeTime.format(s.modified))
+                                        }
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                     }
-                                    .padding(.vertical, 3)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
                                 }
-                                .swipeActions {
-                                    Button("删除", role: .destructive) { deleting = s }.disabled(s.running)
-                                    Button("重命名") { renaming = s; newName = s.name }.tint(.blue)
-                                }
+                                .padding(.vertical, 3)
+                            }
+                            .swipeActions {
+                                Button("删除", role: .destructive) { deleting = s }.disabled(s.running)
+                                Button("重命名") { renaming = s; newName = s.name }.tint(.blue)
                             }
                         }
                     }
@@ -1776,7 +1768,7 @@ struct AGYHistory: View {
             .searchable(text: $search, prompt: "搜索名称或目录")
             .refreshable { await store.reload() }
             .overlay {
-                if filtered.isEmpty {
+                if list.isEmpty {
                     ContentUnavailableView("还没有对话", systemImage: "bubble.left.and.bubble.right", description: Text("在对话页发送第一条消息。"))
                 }
             }
