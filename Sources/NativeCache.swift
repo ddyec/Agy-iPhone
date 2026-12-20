@@ -11,10 +11,10 @@ final class NativeCache {
     private let ioQueue = DispatchQueue(label: "com.ddyec.agy.native-cache", qos: .utility)
     private var pendingWrites: [String: DispatchWorkItem] = [:]
 
-    init() {
-        folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("NativeAGY", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var excluded = folder; var values = URLResourceValues(); values.isExcludedFromBackup = true; try? excluded.setResourceValues(values)
+    init(folder: URL? = nil) {
+        self.folder = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("NativeAGY", isDirectory: true)
+        try? FileManager.default.createDirectory(at: self.folder, withIntermediateDirectories: true)
+        var excluded = self.folder; var values = URLResourceValues(); values.isExcludedFromBackup = true; try? excluded.setResourceValues(values)
     }
 
     private nonisolated static func fileURL(in folder: URL, key: String) -> URL {
@@ -27,6 +27,19 @@ final class NativeCache {
         let url = Self.fileURL(in: folder, key: key)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Reads and decodes cached JSON off `@MainActor` on the serial `ioQueue`,
+    /// preserving FIFO ordering behind queued `write`, `remove`, and `clear` calls.
+    func readAsync<T: Decodable>(_ key: String, as type: T.Type) async -> T? {
+        let url = Self.fileURL(in: folder, key: key)
+        let queue = ioQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let value: T? = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+                continuation.resume(returning: value)
+            }
+        }
     }
 
     func write<T: Encodable>(_ value: T, key: String) {
