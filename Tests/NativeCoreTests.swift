@@ -59,6 +59,24 @@ import Foundation
         let tool = ChatMessage(id: "tool", value: try WireValue.parse(#"{"role":"assistant","content":[{"type":"toolCall","toolCallId":"1","toolName":"read","input":{"path":"README.md"}}]}"#))
         check(tool.content[0]["arguments"]["path"].string == "README.md", "Historical normalized tool arguments")
         check(tool.content[0]["name"].string == "read", "Historical normalized tool name")
+        let multiBlock = ChatMessage(id: "multi", value: try WireValue.parse(#"{"role":"assistant","content":[{"type":"text","text":"第一段"},{"type":"thinking","thinking":"隐藏"},{"type":"text","text":"第二段"}]}"#))
+        check(multiBlock.content.count == 3 && multiBlock.text == "第一段\n第二段", "Eager multi-block text joins only text blocks")
+        let bash = ChatMessage(id: "bash", value: try WireValue.parse(#"{"role":"bashExecution","command":"echo hi","output":"hi"}"#))
+        check(bash.text == "```shell\necho hi\nhi\n```" && bash.content.count == 1, "Eager bashExecution content and text")
+        let encodedMsg = try JSONEncoder().encode(multiBlock)
+        let wireObject = try JSONDecoder().decode(WireValue.self, from: encodedMsg)
+        if case .object(let wireKeys) = wireObject {
+            check(Set(wireKeys.keys) == Set(["id", "value"]), "ChatMessage wire JSON format only encodes id and value")
+        } else {
+            check(false, "ChatMessage wire JSON must be an object")
+        }
+        let decodedMsg = try JSONDecoder().decode(ChatMessage.self, from: encodedMsg)
+        check(decodedMsg == multiBlock && decodedMsg.content == multiBlock.content && decodedMsg.text == "第一段\n第二段", "Decoded ChatMessage eagerly populates content and text with unchanged Equatable")
+        var mutableMsg = ChatMessage(id: "mut", value: .object(["role": .string("assistant"), "content": .array([.object(["type": .string("text"), "text": .string("初稿")])])]))
+        check(mutableMsg.text == "初稿", "Initial text populated")
+        mutableMsg.value = .object(["role": .string("assistant"), "content": .array([.object(["type": .string("text"), "text": .string("终稿")])])])
+        check(mutableMsg.text == "终稿" && mutableMsg.content[0]["text"].string == "终稿", "Mutating value refreshes cached content and text")
+        check(mutableMsg != ChatMessage(id: "mut", value: .object(["role": .string("assistant"), "content": .array([.object(["type": .string("text"), "text": .string("初稿")])])])), "Equatable reflects mutated value")
         print("Passed \(checks) native protocol/rendering checks")
     }
 }
