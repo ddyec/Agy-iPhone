@@ -124,8 +124,8 @@ import Foundation
                 if a.id != b.id || a.user != b.user || a.process != b.process || a.conclusion != b.conclusion ||
                    a.running != b.running || a.sections != b.sections || a.thinkingMessages != b.thinkingMessages ||
                    a.executionSections != b.executionSections || a.toolMessages != b.toolMessages ||
-                   a.fileChanges != b.fileChanges || a.surfacedToolSVGs != b.surfacedToolSVGs ||
-                   a.fingerprint != b.fingerprint {
+                   a.fileChanges != b.fileChanges || a.toolDiffCounts != b.toolDiffCounts ||
+                   a.surfacedToolSVGs != b.surfacedToolSVGs || a.fingerprint != b.fingerprint {
                     return false
                 }
             }
@@ -297,6 +297,155 @@ import Foundation
         let speedup = fullRebuildElapsed / max(incrementalElapsed, 1e-9)
         print(String(format: "Benchmark (%d historical turns x %d ticks): full=%.2f ms (%.3f ms/tick), incremental=%.2f ms (%.3f ms/tick), speedup=%.1fx", historicalTurnCount, tickCount, fullMs, fullMs / Double(tickCount), incMs, incMs / Double(tickCount), speedup))
         check(incrementalElapsed < fullRebuildElapsed, "Incremental turn cache is faster than full rebuild over \(historicalTurnCount) historical turns")
+
+        // 3. Lightweight tool diff counts equivalence and benchmark
+        func checkDiffCountsMatch(_ msg: ChatMessage, expectedAdded: Int, expectedRemoved: Int, _ label: String) {
+            let full = NativeConversationPresentation.computeToolDiff(msg)
+            let light = NativeConversationPresentation.computeToolDiffCounts(msg)
+            check(
+                light.added == full.added && light.removed == full.removed &&
+                light.added == expectedAdded && light.removed == expectedRemoved,
+                "\(label): light=(\(light.added),\(light.removed)) full=(\(full.added),\(full.removed)) expected=(\(expectedAdded),\(expectedRemoved))"
+            )
+        }
+
+        let diffCasesMsg = AGYMessage(id: "diff-cases", role: "assistant", text: "完成", tools: [
+            AGYTool(id: "w-lf", name: "write_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/a.txt"),
+                "Content": .string("line1\nline2\nline3")
+            ]), output: "Written"),
+            AGYTool(id: "w-crlf", name: "write_to_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/b.txt"),
+                "CodeContent": .string("line1\r\nline2\r\n")
+            ]), output: "Written"),
+            AGYTool(id: "w-cr", name: "write", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/c.txt"),
+                "content": .string("a\rb\rc\r\r\nd")
+            ]), output: "Written"),
+            AGYTool(id: "w-empty", name: "write_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/empty.txt"),
+                "Content": .string("")
+            ]), output: "Written"),
+            AGYTool(id: "e-multi", name: "multi_replace_file_content", state: "DONE", parameters: .object([
+                "TargetFile": .string("/workspace/multi.swift"),
+                "ReplacementChunks": .array([
+                    .object([
+                        "TargetContent": .string("let a = 1\r\nlet b = 2\r\nlet c = 3"),
+                        "ReplacementContent": .string("let a = 1\nlet b = 20\nlet d = 4\nlet c = 3")
+                    ]),
+                    .object([
+                        "TargetContent": .string("x\ry\rz"),
+                        "ReplacementContent": .string("x\rz")
+                    ]),
+                    .object([
+                        "TargetContent": .string("same1\r\nsame2"),
+                        "ReplacementContent": .string("same1\nsame2")
+                    ])
+                ])
+            ]), output: "Edited"),
+            AGYTool(id: "e-summary", name: "edit_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/summary.swift")
+            ]), output: "Chunk 1 (+4/-1 lines). Chunk 2 (+3/-2 line)."),
+            AGYTool(id: "e-unified", name: "replace_file_content", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/unified.swift")
+            ]), output: "--- a/unified.swift\r\n+++ b/unified.swift\r\n@@ -1,3 +1,4 @@\r\n context\r\n-old1\r\n-old2\r\n+new1\r\n+new2\r\n+new3\r\n"),
+            AGYTool(id: "e-nopath", name: "edit_file", state: "DONE", parameters: .object([
+                "old_string": .string("a\nb\nc"),
+                "new_string": .string("a\nb1\nb2\nc")
+            ]), output: "Edited"),
+            AGYTool(id: "r-read", name: "read_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/a.txt")
+            ]), output: "+not a diff\n-not a diff")
+        ], finalText: "完成")
+
+        let diffPresented = diffCasesMsg.presented
+        let byID = Dictionary(uniqueKeysWithValues: diffPresented.map { ($0.id, $0) })
+        checkDiffCountsMatch(byID["diff-cases-tool-w-lf"]!, expectedAdded: 3, expectedRemoved: 0, "write_file LF lines")
+        checkDiffCountsMatch(byID["diff-cases-tool-w-crlf"]!, expectedAdded: 3, expectedRemoved: 0, "write_to_file CRLF with trailing newline")
+        checkDiffCountsMatch(byID["diff-cases-tool-w-cr"]!, expectedAdded: 5, expectedRemoved: 0, "write CR and mixed CR/CRLF")
+        checkDiffCountsMatch(byID["diff-cases-tool-w-empty"]!, expectedAdded: 0, expectedRemoved: 0, "write_file empty content")
+        checkDiffCountsMatch(byID["diff-cases-tool-e-multi"]!, expectedAdded: 2, expectedRemoved: 2, "multi_replace_file_content mixed line endings and unchanged chunk")
+        checkDiffCountsMatch(byID["diff-cases-tool-e-summary"]!, expectedAdded: 7, expectedRemoved: 3, "diffSummaryRegex output fallback")
+        checkDiffCountsMatch(byID["diff-cases-tool-e-unified"]!, expectedAdded: 3, expectedRemoved: 2, "unified diff output fallback ignoring +++/--- headers")
+        checkDiffCountsMatch(byID["diff-cases-tool-e-nopath"]!, expectedAdded: 2, expectedRemoved: 1, "edit_file omitting file path")
+        checkDiffCountsMatch(byID["diff-cases-tool-r-read"]!, expectedAdded: 0, expectedRemoved: 0, "non-edit/write tool returns zero counts")
+
+        let toolCallEdit = ChatMessage(
+            id: "tc-edit",
+            value: try WireValue.parse(#"{"role":"assistant","content":[{"type":"toolCall","name":"edit","arguments":{"old_text":"alpha\r\nbeta\r\ngamma","new_text":"alpha\r\nbeta2\r\ngamma"}}]}"#)
+        )
+        checkDiffCountsMatch(toolCallEdit, expectedAdded: 1, expectedRemoved: 1, "toolCall content block edit")
+
+        let settledDiffTurn = NativeConversationPresentation.turns([user] + diffPresented + [toolCallEdit], live: nil, running: false)[0]
+        check(settledDiffTurn.toolDiffCounts["diff-cases-tool-w-lf"] == NativeDiffCounts(added: 3, removed: 0), "Settled turn precomputes write tool diff counts")
+        check(settledDiffTurn.toolDiffCounts["diff-cases-tool-e-multi"] == NativeDiffCounts(added: 2, removed: 2), "Settled turn precomputes multi-chunk edit diff counts")
+        check(settledDiffTurn.toolDiffCounts["diff-cases-tool-e-summary"] == NativeDiffCounts(added: 7, removed: 3), "Settled turn precomputes regex fallback diff counts")
+        check(settledDiffTurn.toolDiffCounts["diff-cases-tool-e-unified"] == NativeDiffCounts(added: 3, removed: 2), "Settled turn precomputes unified diff fallback counts")
+        check(settledDiffTurn.toolDiffCounts["diff-cases-tool-e-nopath"] == nil, "Edit omitting file path is absent from turn.toolDiffCounts and falls back cleanly")
+        check(settledDiffTurn.toolDiffCounts["tc-edit"] == nil, "toolCall content block is absent from turn.toolDiffCounts and falls back cleanly")
+
+        let runningDiffTurn = NativeConversationPresentation.turns([user] + diffPresented, live: nil, running: true)[0]
+        check(runningDiffTurn.toolDiffCounts.isEmpty, "Running turn leaves toolDiffCounts empty")
+
+        // Benchmark: computeToolDiffCounts vs full computeToolDiff on large edits and writes
+        var largeOldLines: [String] = []
+        var largeNewLines: [String] = []
+        largeOldLines.reserveCapacity(2000)
+        largeNewLines.reserveCapacity(2010)
+        for i in 0..<2000 {
+            let line = "    let value_\(i) = computeMetric(index: \(i), label: \"segment-\(i)\")"
+            largeOldLines.append(line)
+            if i == 1000 {
+                for j in 0..<12 {
+                    largeNewLines.append("    let inserted_\(j) = \(j * 2)")
+                }
+            } else if i == 1001 || i == 1002 {
+                continue
+            } else {
+                largeNewLines.append(line)
+            }
+        }
+        let largeEditPayload = AGYMessage(id: "bench-diff", role: "assistant", text: "done", tools: [
+            AGYTool(id: "edit", name: "edit_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/Sources/LargeFile.swift"),
+                "Target": .string(largeOldLines.joined(separator: "\r\n")),
+                "Replacement": .string(largeNewLines.joined(separator: "\r\n"))
+            ]), output: "Edited"),
+            AGYTool(id: "write", name: "write_file", state: "DONE", parameters: .object([
+                "Path": .string("/workspace/Sources/LargeWrite.swift"),
+                "Content": .string(largeNewLines.joined(separator: "\r\n"))
+            ]), output: "Written")
+        ], finalText: "done").presented
+        let largeEditMsg = largeEditPayload[0]
+        let largeWriteMsg = largeEditPayload[1]
+        checkDiffCountsMatch(largeEditMsg, expectedAdded: 12, expectedRemoved: 3, "Large edit counts match full diff")
+        checkDiffCountsMatch(largeWriteMsg, expectedAdded: 2009, expectedRemoved: 0, "Large write counts match full diff")
+
+        let diffBenchIterations = 40
+        let tFullStart = Date().timeIntervalSinceReferenceDate
+        var fullChecksum = 0
+        for _ in 0..<diffBenchIterations {
+            let d1 = NativeConversationPresentation.computeToolDiff(largeEditMsg)
+            let d2 = NativeConversationPresentation.computeToolDiff(largeWriteMsg)
+            fullChecksum += d1.added + d1.removed + d2.added + d2.removed
+        }
+        let fullDiffElapsed = Date().timeIntervalSinceReferenceDate - tFullStart
+
+        let tLightStart = Date().timeIntervalSinceReferenceDate
+        var lightChecksum = 0
+        for _ in 0..<diffBenchIterations {
+            let c1 = NativeConversationPresentation.computeToolDiffCounts(largeEditMsg)
+            let c2 = NativeConversationPresentation.computeToolDiffCounts(largeWriteMsg)
+            lightChecksum += c1.added + c1.removed + c2.added + c2.removed
+        }
+        let lightDiffElapsed = Date().timeIntervalSinceReferenceDate - tLightStart
+
+        check(lightChecksum == fullChecksum, "Large diff benchmark checksums match")
+        let fullDiffMs = fullDiffElapsed * 1000.0
+        let lightDiffMs = lightDiffElapsed * 1000.0
+        let diffSpeedup = fullDiffElapsed / max(lightDiffElapsed, 1e-9)
+        print(String(format: "Diff benchmark (%d iterations x 2000-line edit+write): full=%.2f ms, counts=%.2f ms, speedup=%.1fx", diffBenchIterations, fullDiffMs, lightDiffMs, diffSpeedup))
+        check(lightDiffElapsed < fullDiffElapsed, "Lightweight computeToolDiffCounts is faster than full computeToolDiff on large edits")
 
         print("Passed \(checks) conversation presentation and download link checks")
     }

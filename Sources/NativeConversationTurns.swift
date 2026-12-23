@@ -94,7 +94,7 @@ private struct NativeTurnTimeline: View, Equatable {
                             .id(message.id + "-working")
                     }
                 case .tools:
-                    NativeToolGroup(section: section, defaultExpanded: true)
+                    NativeToolGroup(section: section, defaultExpanded: true, toolDiffCounts: turn.toolDiffCounts)
                         .id(section.id + "-working")
                 }
             }
@@ -202,7 +202,7 @@ private struct NativeTurnTimeline: View, Equatable {
                                                 .id(message.id + "-finished")
                                         }
                                     case .tools:
-                                        NativeToolGroup(section: section, defaultExpanded: true)
+                                        NativeToolGroup(section: section, defaultExpanded: true, toolDiffCounts: turn.toolDiffCounts)
                                             .id(section.id + "-finished")
                                     case .thinking:
                                         EmptyView()
@@ -238,13 +238,15 @@ private struct NativeTurnTimeline: View, Equatable {
 private struct NativeToolGroup: View {
     let section: NativeProcessSection
     var defaultExpanded = false
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
     @State private var expanded: Bool
     private var active: Bool { section.messages.contains { ["ACTIVE", "RUNNING"].contains($0.value["toolState"].string) } }
     private var hasError: Bool { section.messages.contains { $0.value["isError"].bool } }
 
-    init(section: NativeProcessSection, defaultExpanded: Bool = false) {
+    init(section: NativeProcessSection, defaultExpanded: Bool = false, toolDiffCounts: [String: NativeDiffCounts] = [:]) {
         self.section = section
         self.defaultExpanded = defaultExpanded
+        self.toolDiffCounts = toolDiffCounts
         _expanded = State(initialValue: defaultExpanded)
     }
 
@@ -286,7 +288,7 @@ private struct NativeToolGroup: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(section.messages) { message in
-                        NativeToolActionRow(message: message).equatable()
+                        NativeToolActionRow(message: message, precomputedCounts: toolDiffCounts[message.id]).equatable()
                     }
                 }
             }
@@ -296,10 +298,12 @@ private struct NativeToolGroup: View {
 
 private struct NativeToolActionRow: View, Equatable {
     let message: ChatMessage
+    let precomputedCounts: NativeDiffCounts?
     @State private var showDetail = false
 
     static func == (lhs: NativeToolActionRow, rhs: NativeToolActionRow) -> Bool {
         lhs.message.id == rhs.message.id
+            && lhs.precomputedCounts == rhs.precomputedCounts
             && lhs.message.value["toolState"].string == rhs.message.value["toolState"].string
             && lhs.message.value["isError"].bool == rhs.message.value["isError"].bool
             && lhs.message.value["toolOutput"].string.utf8.count == rhs.message.value["toolOutput"].string.utf8.count
@@ -307,7 +311,7 @@ private struct NativeToolActionRow: View, Equatable {
 
     var body: some View {
         let brief = NativeConversationPresentation.toolBrief(message)
-        let diff = NativeConversationPresentation.computeToolDiff(message)
+        let counts = precomputedCounts ?? NativeConversationPresentation.computeToolDiffCounts(message)
         let failed = message.value["isError"].bool
         let active = ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string)
         VStack(alignment: .leading, spacing: 8) {
@@ -334,8 +338,8 @@ private struct NativeToolActionRow: View, Equatable {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 4)
-                    if diff.added > 0 || diff.removed > 0 {
-                        NativeDiffBadge(added: diff.added, removed: diff.removed)
+                    if counts.added > 0 || counts.removed > 0 {
+                        NativeDiffBadge(added: counts.added, removed: counts.removed)
                     }
                     if failed {
                         Text("失败")
@@ -353,6 +357,7 @@ private struct NativeToolActionRow: View, Equatable {
             NativeMessageMedia(message: message)
 
             if showDetail {
+                let diff = NativeConversationPresentation.computeToolDiff(message)
                 Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 8) {
                     if !diff.lines.isEmpty {
