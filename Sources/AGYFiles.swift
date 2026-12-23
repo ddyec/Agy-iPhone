@@ -8,6 +8,7 @@ struct AGYFiles: View {
     @State private var scope = "workspace"
     @State private var path = ""
     @State private var listing: AGYFileListing?
+    @State private var visibleEntries: [AGYFileEntry] = []
     @State private var search = ""
     @State private var showHidden = false
     @State private var newest = false
@@ -19,14 +20,6 @@ struct AGYFiles: View {
     @State private var picker: AGYAttachmentPicker?
     @State private var requestID = UUID()
     private var context: String { store.accountProfile + ":" + (store.selectedSessionID ?? "new") + ":" + store.cwd }
-    private var visible: [AGYFileEntry] {
-        (listing?.entries ?? []).filter {
-            (showHidden || !$0.name.hasPrefix(".")) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
-        }.sorted {
-            if $0.directory != $1.directory { return $0.directory }
-            return newest ? $0.modified > $1.modified : $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-    }
     var body: some View {
         NavigationStack {
             List {
@@ -62,10 +55,10 @@ struct AGYFiles: View {
                 if loading { ProgressView("正在读取文件…") }
                 if working { ProgressView(status.isEmpty ? "正在处理…" : status) }
                 if let issue { Section { Text(issue).foregroundStyle(.red); Button("重试") { Task { await load() } } } }
-                if !loading, visible.isEmpty, issue == nil {
+                if !loading, visibleEntries.isEmpty, issue == nil {
                     Text(search.isEmpty ? "这里还没有文件" : "没有匹配的文件").foregroundStyle(.secondary)
                 }
-                ForEach(visible) { entry in
+                ForEach(visibleEntries) { entry in
                     HStack(spacing: 12) {
                         Button {
                             if entry.directory { enter(entry) } else { Task { await download(entry) } }
@@ -108,8 +101,11 @@ struct AGYFiles: View {
                 if picking { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
             }
             .refreshable { await load() }
-            .task(id: context) { path = ""; listing = nil; await load() }
-            .onChange(of: scope) { _, _ in path = ""; listing = nil; Task { await load() } }
+            .task(id: context) { path = ""; updateListing(nil); await load() }
+            .onChange(of: scope) { _, _ in path = ""; updateListing(nil); Task { await load() } }
+            .onChange(of: search) { _, _ in refreshVisibleEntries() }
+            .onChange(of: showHidden) { _, _ in refreshVisibleEntries() }
+            .onChange(of: newest) { _, _ in refreshVisibleEntries() }
             .sheet(item: $preview) { NativeDownloadedFile(url: $0.url) }
             .sheet(item: $picker) { selection in
                 if selection == .files {
@@ -119,6 +115,22 @@ struct AGYFiles: View {
                 }
             }
         }
+    }
+    private func updateListing(_ newListing: AGYFileListing?) {
+        listing = newListing
+        refreshVisibleEntries()
+    }
+    private func refreshVisibleEntries() {
+        guard let entries = listing?.entries else {
+            visibleEntries = []
+            return
+        }
+        visibleEntries = AGYFilePresentation.visibleEntries(
+            entries,
+            showHidden: showHidden,
+            search: search,
+            newest: newest
+        )
     }
     private func enter(_ entry: AGYFileEntry) {
         path = [path, entry.name].filter { !$0.isEmpty }.joined(separator: "/")
@@ -149,11 +161,11 @@ struct AGYFiles: View {
             } else if source == "workspace" {
                 result = try await api.json("workspace", query: ["cwd": store.cwd, "path": folder])
             } else {
-                listing = nil; return
+                updateListing(nil); return
             }
             guard requestID == token, context == original, scope == source, path == folder else { return }
-            listing = result
-        } catch { if requestID == token, context == original { listing = nil; issue = error.localizedDescription } }
+            updateListing(result)
+        } catch { if requestID == token, context == original { updateListing(nil); issue = error.localizedDescription } }
     }
     @MainActor private func download(_ entry: AGYFileEntry) async {
         guard !working, let api = store.api else { return }
