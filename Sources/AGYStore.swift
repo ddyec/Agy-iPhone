@@ -88,6 +88,8 @@ struct AGYDraftAttachment: Identifiable {
     @ObservationIgnored private var streamFlushTask: Task<Void, Never>?
     @ObservationIgnored private var initialHydrationTask: Task<Void, Never>?
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceValidationTask: Task<Void, Never>?
+    @ObservationIgnored private let protocolClasses: [AnyClass]?
     @ObservationIgnored private var pendingStreamSnapshot: AGYSession?
     @ObservationIgnored private var lastStreamApplyTime: ContinuousClock.Instant?
     @ObservationIgnored private var lastStreamEventAt: ContinuousClock.Instant?
@@ -130,8 +132,9 @@ struct AGYDraftAttachment: Identifiable {
         presentationCache.update(session: selected)
     }
     var draftKey: String { "draft-" + (selected?.id ?? "new") }
-    init(cache: NativeCache? = nil) {
+    init(cache: NativeCache? = nil, protocolClasses: [AnyClass]? = nil) {
         self.cache = cache ?? NativeCache()
+        self.protocolClasses = protocolClasses
         if !UserDefaults.standard.bool(forKey: "nativeTimelineV2") {
             UserDefaults.standard.set(NativeOutputMode.steps.rawValue, forKey: "nativeOutputMode")
             UserDefaults.standard.set(true, forKey: "nativeTimelineV2")
@@ -188,37 +191,99 @@ struct AGYDraftAttachment: Identifiable {
         liveActivity.update(selected, scope: liveScope, foreground: foreground, backgroundSync: backgroundID != .invalid)
     }
     func openActivity(_ url: URL) async {
-        if !connected { await restore() }
+        var handledSessionID: String?
+        if !connected {
+            let savedProfile = UserDefaults.standard.string(forKey: "activeAccountProfile") ?? ""
+            let candidateID = AGYStartupPolicy.candidateActivitySessionID(
+                url: url,
+                savedScope: AGYLiveActivity.scope(savedProfile)
+            )
+            handledSessionID = await restore(targetSessionID: candidateID)
+        }
         guard connected, let id = AGYActivityPolicy.session(from: url, scope: liveScope) else { return }
         guard pending == nil || pending?.sessionID == id else { error = "请先核对待确认消息，再打开其他会话。"; return }
         tab = 0
+        if handledSessionID == id {
+            if chatPath != [id] { chatPath = [id] }
+            return
+        }
         await select(id)
     }
-    func restore() async {
-        guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return }
-        await connect(c)
+    @discardableResult
+    func restore(targetSessionID: String? = nil) async -> String? {
+        guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return nil }
+        return await connect(c, targetSessionID: targetSessionID)
     }
-    func connect(_ credentials: AGYCredentials) async {
+    private func fetchStartupSessions(using client: AGYAPI) async -> Result<AGYSessions, Error> {
+        do { return .success(try await client.json("sessions")) }
+        catch { return .failure(error) }
+    }
+    private func fetchStartupSession(_ id: String?, using client: AGYAPI) async -> Result<AGYSession, Error>? {
+        guard let id else { return nil }
+        do { return .success(try await client.json("sessions/\(id)")) }
+        catch { return .failure(error) }
+    }
+    private func applyPrefetchedSession(_ snapshot: AGYSession, id: String, account: UUID, enterConversation: Bool = true) {
+        guard epoch == account else { return }
+        let switching = selected?.id != id
+        if switching {
+            if !draft.isEmpty || !references.isEmpty { saveDraft() }
+            attachmentContext = UUID(); attachments = []; references = []; importing = false
+            draft = ""
+        }
+        if enterConversation && chatPath != [id] { chatPath = [id] }
+        selectionEpoch = UUID(); let token = selectionEpoch
+        cacheHydrationTask?.cancel()
+        cancelStreaming(); heartbeatTask?.cancel()
+        networkSnapshotEpoch = token
+        selected = snapshot; cwd = snapshot.cwd; model = snapshot.model; mode = snapshot.mode
+        approvalMode = snapshot.approvalMode ?? "legacy"
+        cache.write(snapshot, key: "session-" + id)
+        reconcilePending(snapshot)
+        if switching {
+            hydrateDraftAndReferences(key: "draft-" + id, selection: token, account: account)
+        }
+        watch(id)
+    }
+    @discardableResult
+    func connect(_ credentials: AGYCredentials, targetSessionID: String? = nil) async -> String? {
         epoch = UUID(); let token = epoch
-        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); networkSnapshotEpoch = nil
+        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); workspaceValidationTask?.cancel(); workspaceValidationTask = nil; networkSnapshotEpoch = nil
         heartbeatTask?.cancel(); endBackgroundTime()
         cancelStreaming(); api?.invalidate()
-        let client = AGYAPI(credentials: credentials)
+        let client = AGYAPI(credentials: credentials, protocolClasses: protocolClasses)
         api = client; busy = true; connection = "正在连接"; error = nil; connected = false
         defer { if epoch == token { busy = false } }
+        let savedProfile = UserDefaults.standard.string(forKey: "activeAccountProfile")
+        let speculativeSessionID = AGYStartupPolicy.speculativeSessionID(
+            url: credentials.url,
+            savedProfile: savedProfile,
+            pendingSessionID: pending?.sessionID,
+            targetSessionID: targetSessionID,
+            selectedSessionID: selected?.id,
+            resumeSessionID: {
+                guard let savedProfile, !savedProfile.isEmpty else { return nil }
+                return liveActivity.resumeSession(scope: AGYLiveActivity.scope(savedProfile))
+            }
+        )
         do {
-            let status: AGYStatus = try await client.json("status")
-            let available: AGYModels = try await client.json("models")
-            guard epoch == token else { return }
-            guard status.version == 1, !available.models.isEmpty else { throw AGYError.message("服务器协议不兼容或没有可用模型") }
+            async let statusTask: AGYStatus = client.json("status")
+            async let modelsTask: AGYModels = client.json("models")
+            async let sessionsTask = fetchStartupSessions(using: client)
+            async let targetSessionTask = fetchStartupSession(speculativeSessionID, using: client)
+
+            let (status, available) = try await (statusTask, modelsTask)
+            guard epoch == token else { return nil }
+            try AGYStartupPolicy.validate(status: status, available: available)
             roots = status.roots; cwd = roots.first ?? ""; models = available.models
             families = available.families ?? []
             queueReady = status.capabilities?.queue == true
             steeringReady = status.capabilities?.steering == true
             fileBrowserReady = status.capabilities?.fileBrowser == true && status.capabilities?.directoryMentions == true
             gatewayReady = status.capabilities?.nativeApprovals == true && status.capabilities?.separateEffort == true
-            let profile = credentials.url.absoluteString + "#" + (status.accountProfile ?? "legacy")
-            if UserDefaults.standard.string(forKey: "activeAccountProfile") != profile {
+            let profile = AGYStartupPolicy.accountProfile(url: credentials.url, accountProfile: status.accountProfile)
+            let profileChanged = savedProfile != profile
+            if profileChanged {
                 liveActivity.clear()
                 sessionsGeneration &+= 1
                 draftEpoch = UUID()
@@ -234,23 +299,68 @@ struct AGYDraftAttachment: Identifiable {
             defaultModel = status.defaultModel
             restoreConfiguration()
             if fileBrowserReady, cwd != roots.first {
-                do { let _: AGYFileListing = try await client.json("workspace", query: ["cwd": cwd]) }
-                catch {
-                    guard epoch == token else { return }
-                    cwd = roots.first ?? ""
-                    homeConfig.workspace = cwd
-                    self.error = "上次选择的项目目录暂不可用，已返回工作区。"
+                let validatedCwd = cwd
+                let fallbackRoot = roots.first ?? ""
+                workspaceValidationTask = Task { [weak self] in
+                    do { let _: AGYFileListing = try await client.json("workspace", query: ["cwd": validatedCwd]) }
+                    catch {
+                        guard !Task.isCancelled, let self, self.epoch == token else { return }
+                        if self.selected == nil && self.cwd == validatedCwd {
+                            self.cwd = fallbackRoot
+                            self.homeConfig.workspace = fallbackRoot
+                            self.error = AGYStartupPolicy.workspaceFallbackError
+                        } else if self.homeConfig.workspace == validatedCwd {
+                            self.homeConfig.workspace = fallbackRoot
+                        }
+                    }
                 }
             }
-            guard epoch == token else { return }
+            guard epoch == token else { return nil }
             guard SecureStore.write(try JSONEncoder().encode(credentials), account: "connection") else { throw AGYError.message("无法将连接信息保存到钥匙串") }
             storedURL = credentials.url.absoluteString
             connected = true; connection = "已就绪"
             if !gatewayReady { error = "请先部署本包新版后端并完成独立账号登录，才能使用模型/思考强度与原生审批。历史仍可查看。" }
-            await reload()
-            if let pending { await select(pending.sessionID) }
-            else if let id = selected?.id ?? liveActivity.resumeSession(scope: liveScope) { await select(id) }
-        } catch { if epoch == token { self.error = error.localizedDescription; connection = "连接失败" } }
+
+            let sessionsResult = await sessionsTask
+            guard epoch == token else { return nil }
+            switch sessionsResult {
+            case .success(let reply):
+                sessionsGeneration &+= 1
+                sessions = reply.sessions
+                cache.write(sessions, key: "sessions")
+            case .failure(let sessionsError):
+                self.error = sessionsError.localizedDescription
+            }
+
+            let resumeID = AGYStartupPolicy.resolvedResumeSessionID(
+                profileChanged: profileChanged,
+                pendingSessionID: pending?.sessionID,
+                targetSessionID: targetSessionID,
+                selectedSessionID: selected?.id,
+                resumeSessionID: { liveActivity.resumeSession(scope: liveScope) }
+            )
+            if let resumeID, !profileChanged, resumeID == speculativeSessionID {
+                let targetResult = await targetSessionTask
+                guard epoch == token else { return nil }
+                switch targetResult {
+                case .success(let snapshot):
+                    applyPrefetchedSession(snapshot, id: resumeID, account: token)
+                case .failure(let targetError):
+                    self.error = targetError.localizedDescription
+                case nil:
+                    await select(resumeID)
+                }
+                return resumeID
+            }
+            if let resumeID {
+                await select(resumeID)
+                return resumeID
+            }
+            return nil
+        } catch {
+            if epoch == token { self.error = error.localizedDescription; connection = "连接失败" }
+            return nil
+        }
     }
     func reload() async {
         guard let api else { return }
@@ -366,6 +476,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     func chooseWorkspace(_ path: String) {
         guard selected == nil, !busy else { return }
+        workspaceValidationTask?.cancel(); workspaceValidationTask = nil
         cwd = path; references = []; saveDraft(); rememberConfiguration()
     }
     private func reconcilePending(_ s: AGYSession) {
@@ -817,7 +928,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     func disconnect() {
         liveActivity.clear(); heartbeatTask?.cancel(); endBackgroundTime()
-        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); networkSnapshotEpoch = nil; sessionsGeneration &+= 1
+        initialHydrationTask?.cancel(); cacheHydrationTask?.cancel(); workspaceValidationTask?.cancel(); workspaceValidationTask = nil; networkSnapshotEpoch = nil; sessionsGeneration &+= 1
         epoch = UUID(); selectionEpoch = UUID(); cancelStreaming(); api?.invalidate(); api = nil
         SecureStore.delete("connection"); SecureStore.delete("pending-send"); storedURL = ""; pending = nil
         connected = false; busy = false; sessions = []; selected = nil; chatPath = []; draft = ""; saveDraft(); error = nil; connection = "尚未连接"
