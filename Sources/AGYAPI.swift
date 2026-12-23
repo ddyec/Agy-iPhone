@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 final class AGYRedirectPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -133,11 +135,17 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
     private let externalPolicy = AGYExternalRedirectPolicy()
     private let session: URLSession
     private let externalSession: URLSession
+    private let protocolClasses: [AnyClass]?
     private let userAgent: String
     static let maxPreviewBytes = 25 * 1024 * 1024
-    init(credentials: AGYCredentials) {
+    init(credentials: AGYCredentials, protocolClasses: [AnyClass]? = nil) {
         self.credentials = credentials
+        self.protocolClasses = protocolClasses
+        #if canImport(UIKit)
         let os = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
+        #else
+        let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: ".", with: "_")
+        #endif
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.6"
         self.userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS \(os) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AGY-iPhone/\(version)"
         let config = URLSessionConfiguration.ephemeral
@@ -145,6 +153,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         config.timeoutIntervalForResource = 600
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses { config.protocolClasses = protocolClasses }
         session = URLSession(configuration: config, delegate: policy, delegateQueue: nil)
         let externalConfig = URLSessionConfiguration.ephemeral
         externalConfig.timeoutIntervalForRequest = 65
@@ -277,6 +286,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         config.timeoutIntervalForResource = 600
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses { config.protocolClasses = protocolClasses }
 
         let queue = OperationQueue()
         queue.name = "com.ddyec.agy.sse"
