@@ -69,33 +69,98 @@ class HybridBroker:
             self.devices[(sid,device)]={'deviceID':device,'platform':platform,'architecture':arch,'tools':tools,'seen':time.monotonic()}
         return {'registered':True,'accountProfile':self.gateway.account_profile}
 
-    def inspect(self,sid):
-        cwd=Path(self.gateway.get(sid)['cwd']); hints=[]
-        if (cwd/'Package.swift').is_file() or any(cwd.glob('*.xcodeproj')) or any(cwd.glob('*.xcworkspace')):hints.append('macos')
-        if any(cwd.glob('*.sln')) or any(cwd.glob('*.csproj')) or any(cwd.glob('src/*/*.csproj')) or (cwd/'Directory.Build.props').is_file() or (cwd/'build-manifest.json').is_file():hints.append('windows')
-        if (cwd/'package.json').is_file():hints.append('server-web (unless Electron/macOS/Windows native packaging is requested)')
-        if (cwd/'CMakeLists.txt').is_file() or (cwd/'Cargo.toml').is_file():hints.append('server by default; macos/windows for native targets')
+    def online_devices(self, sid):
         with self.lock:
-            seen=set(); devices=[]
-            for target_sid in (sid,'*'):
-                for (s,_),d in self.devices.items():
-                    if s==target_sid and time.monotonic()-d['seen']<15 and d['deviceID'] not in seen:
+            now = time.monotonic()
+            seen = set()
+            devices = []
+            for target_sid in (sid, '*'):
+                for (s, _), d in self.devices.items():
+                    if s == target_sid and now - d['seen'] < 15 and d['deviceID'] not in seen:
                         seen.add(d['deviceID'])
-                        devices.append({k:v for k,v in d.items() if k!='seen'})
-        return {'devices':devices,'projectHints':hints,'server':{'platform':'linux','architecture':os.uname().machine},'policy':'Use the server native terminal for web/Linux tasks. Use build for macOS or Windows native targets; inspect manifests and user intent, not filename alone. Never claim a missing toolchain or offline device is available.'}
+                        devices.append({k: v for k, v in d.items() if k != 'seen'})
+            return devices
+
+    @staticmethod
+    def _project_hints(cwd):
+        has_macos = has_windows = has_web = has_native = has_src_dir = False
+        try:
+            with os.scandir(cwd) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(('.xcodeproj', '.xcworkspace')):
+                        has_macos = True
+                    elif name.endswith(('.sln', '.csproj')):
+                        has_windows = True
+                    elif name == 'src':
+                        try:
+                            if entry.is_dir():
+                                has_src_dir = True
+                        except OSError:
+                            pass
+                    elif name in ('Package.swift', 'Directory.Build.props', 'build-manifest.json', 'package.json', 'CMakeLists.txt', 'Cargo.toml'):
+                        try:
+                            is_file = entry.is_file()
+                        except OSError:
+                            is_file = False
+                        if not is_file:
+                            continue
+                        if name == 'Package.swift':
+                            has_macos = True
+                        elif name in ('Directory.Build.props', 'build-manifest.json'):
+                            has_windows = True
+                        elif name == 'package.json':
+                            has_web = True
+                        else:
+                            has_native = True
+        except OSError:
+            return []
+        if not has_windows and has_src_dir:
+            try:
+                with os.scandir(os.path.join(cwd, 'src')) as subdirs:
+                    for sub in subdirs:
+                        try:
+                            if not sub.is_dir():
+                                continue
+                            with os.scandir(sub.path) as children:
+                                for child in children:
+                                    if child.name.endswith('.csproj'):
+                                        has_windows = True
+                                        break
+                        except OSError:
+                            continue
+                        if has_windows:
+                            break
+            except OSError:
+                pass
+        hints = []
+        if has_macos:
+            hints.append('macos')
+        if has_windows:
+            hints.append('windows')
+        if has_web:
+            hints.append('server-web (unless Electron/macOS/Windows native packaging is requested)')
+        if has_native:
+            hints.append('server by default; macos/windows for native targets')
+        return hints
+
+    def inspect(self, sid, include_hints=True):
+        hints = self._project_hints(self.gateway.session_cwd(sid)) if include_hints else []
+        devices = self.online_devices(sid)
+        return {'devices': devices, 'projectHints': hints, 'server': {'platform': 'linux', 'architecture': os.uname().machine}, 'policy': 'Use the server native terminal for web/Linux tasks. Use build for macOS or Windows native targets; inspect manifests and user intent, not filename alone. Never claim a missing toolchain or offline device is available.'}
 
     def tool(self,token,operation,args):
         with self.lock: context=self.contexts.get(token)
         if not context:raise HybridError('Expired AI turn')
         sid,review_token,_=context
-        if operation=='inspect':return self.inspect(sid)
+        if operation=='inspect':return self.inspect(sid, include_hints=not bool((args or {}).get('devicesOnly')))
         if operation!='build':raise HybridError('Unknown build operation')
         command=args.get('command'); artifacts=args.get('artifacts',[]); subdir=args.get('subdirectory','.')
         if not isinstance(command,str) or not command.strip() or len(command.encode())>16000:raise HybridError('Invalid build command')
         if not isinstance(artifacts,list) or len(artifacts)>7:raise HybridError('At most 7 artifact paths')
         for p in [subdir]+artifacts:
             if not isinstance(p,str) or not p or p.startswith(('/', '~')) or '\\' in p or '..' in Path(p).parts or '\0' in p:raise HybridError('Paths must be project-relative without parent traversal')
-        devices=self.inspect(sid)['devices']
+        devices=self.online_devices(sid)
         if not devices:raise HybridError('No online Mac or Windows PC for this conversation. Open the client app and enable AI builds; do not substitute a server build for a native target.')
         device=devices[0]['deviceID']
         # Note: In review mode, the CLI PreToolUse hook (review_hook.py) has ALREADY required and obtained

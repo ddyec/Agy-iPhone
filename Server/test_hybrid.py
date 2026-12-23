@@ -1,7 +1,9 @@
-import io, json, subprocess, sys, tempfile, threading, time, unittest, uuid
+import copy, io, json, os, subprocess, sys, tempfile, threading, time, unittest, uuid
 from pathlib import Path
+from unittest import mock
+import device_mcp
 from gateway import Gateway, Failure
-from hybrid import HybridError
+from hybrid import HybridBroker, HybridError
 from test_gateway import FAKE
 
 
@@ -174,6 +176,204 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":resul
                 time.sleep(.02)
             self.g.review.close()
             self.g.review = None
+
+    def test_online_devices_and_devices_only_skip_gateway_get_and_disk_scans(self):
+        with mock.patch.object(self.g, 'get', side_effect=AssertionError('Gateway.get should not be called')), \
+             mock.patch.object(self.g, 'session_cwd', side_effect=AssertionError('Gateway.session_cwd should not be called')), \
+             mock.patch('hybrid.os.scandir', side_effect=AssertionError('os.scandir should not be called')):
+            devices = self.b.online_devices(self.sid)
+            self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]['deviceID'], self.device)
+
+            res = self.b.tool(self.token, 'inspect', {'devicesOnly': True})
+            self.assertEqual(res['devices'], devices)
+            self.assertEqual(res['projectHints'], [])
+            self.assertIn('server', res)
+            self.assertIn('policy', res)
+
+            with mock.patch.dict(os.environ, {'AGY_DEVICE_CONTEXT': str(self.context)}):
+                self.assertTrue(device_mcp._has_online_devices())
+
+            # Build dispatch device lookup also skips Gateway.get and disk scans
+            self.b.devices[(self.sid, self.device)]['seen'] -= 20
+            with self.assertRaises(HybridError):
+                self.b.tool(self.token, 'build', {'command': 'swift build'})
+
+    def test_session_cwd_reads_active_session_without_deepcopy_and_404s_missing(self):
+        self.assertEqual(self.g.session_cwd(self.sid), str(self.root))
+        with self.assertRaises(Failure) as ctx:
+            self.g.session_cwd('nonexistent-session-id')
+        self.assertEqual(ctx.exception.status, 404)
+
+        active_session = self.g.get(self.sid)
+        active_session['running'] = True
+        with self.g.lock:
+            self.g.active_sessions[self.sid] = {'session': active_session, 'dirty': False, 'last_flush': time.monotonic()}
+        try:
+            with mock.patch.object(self.g, 'get', side_effect=AssertionError('Gateway.get should not be called')), \
+                 mock.patch('gateway.copy.deepcopy', side_effect=AssertionError('copy.deepcopy should not be called')):
+                self.assertEqual(self.g.session_cwd(self.sid), str(self.root))
+                inspected = self.b.inspect(self.sid)
+                self.assertEqual(len(inspected['devices']), 1)
+                self.assertEqual(list(inspected.keys()), ['devices', 'projectHints', 'server', 'policy'])
+        finally:
+            with self.g.lock:
+                self.g.active_sessions.pop(self.sid, None)
+
+    def test_project_hints_match_all_layouts_and_handle_edge_cases(self):
+        def make_ws(name):
+            ws = self.root / name
+            ws.mkdir()
+            return ws
+
+        self.assertEqual(HybridBroker._project_hints(make_ws('empty')), [])
+
+        # Missing cwd returns empty hints without raising
+        self.assertEqual(HybridBroker._project_hints(self.root / 'does-not-exist'), [])
+
+        # Exact manifest filenames must be files, not directories
+        ws_dir_manifests = make_ws('dir_manifests')
+        for dirname in ('Package.swift', 'Directory.Build.props', 'build-manifest.json', 'package.json', 'CMakeLists.txt', 'Cargo.toml'):
+            (ws_dir_manifests / dirname).mkdir()
+        self.assertEqual(HybridBroker._project_hints(ws_dir_manifests), [])
+
+        # Individual macOS triggers
+        ws_swift = make_ws('swift_pkg')
+        (ws_swift / 'Package.swift').write_text('// swift')
+        self.assertEqual(HybridBroker._project_hints(ws_swift), ['macos'])
+
+        ws_xcodeproj = make_ws('xcode_proj')
+        (ws_xcodeproj / 'Demo.xcodeproj').mkdir()
+        self.assertEqual(HybridBroker._project_hints(ws_xcodeproj), ['macos'])
+
+        ws_xcworkspace = make_ws('xcode_ws')
+        (ws_xcworkspace / 'Demo.xcworkspace').mkdir()
+        self.assertEqual(HybridBroker._project_hints(ws_xcworkspace), ['macos'])
+
+        # Individual Windows triggers
+        ws_sln = make_ws('win_sln')
+        (ws_sln / 'App.sln').write_text('')
+        (ws_sln / 'src' / 'sub').mkdir(parents=True)
+        real_scandir = os.scandir
+        scanned_paths = []
+        def tracking_scandir(path):
+            scanned_paths.append(str(path))
+            return real_scandir(path)
+        with mock.patch('hybrid.os.scandir', side_effect=tracking_scandir):
+            self.assertEqual(HybridBroker._project_hints(ws_sln), ['windows'])
+        # Root .sln already added windows, so src/ must not be scanned
+        self.assertEqual(scanned_paths, [str(ws_sln)])
+
+        ws_csproj = make_ws('win_csproj')
+        (ws_csproj / 'App.csproj').write_text('')
+        self.assertEqual(HybridBroker._project_hints(ws_csproj), ['windows'])
+
+        ws_props = make_ws('win_props')
+        (ws_props / 'Directory.Build.props').write_text('')
+        self.assertEqual(HybridBroker._project_hints(ws_props), ['windows'])
+
+        ws_manifest = make_ws('win_manifest')
+        (ws_manifest / 'build-manifest.json').write_text('{}')
+        self.assertEqual(HybridBroker._project_hints(ws_manifest), ['windows'])
+
+        ws_src_csproj = make_ws('win_src_csproj')
+        (ws_src_csproj / 'src' / 'App').mkdir(parents=True)
+        (ws_src_csproj / 'src' / 'App' / 'App.csproj').write_text('')
+        self.assertEqual(HybridBroker._project_hints(ws_src_csproj), ['windows'])
+
+        # Web and native triggers
+        ws_web = make_ws('web_pkg')
+        (ws_web / 'package.json').write_text('{}')
+        self.assertEqual(HybridBroker._project_hints(ws_web), ['server-web (unless Electron/macOS/Windows native packaging is requested)'])
+
+        ws_cmake = make_ws('cmake_pkg')
+        (ws_cmake / 'CMakeLists.txt').write_text('')
+        self.assertEqual(HybridBroker._project_hints(ws_cmake), ['server by default; macos/windows for native targets'])
+
+        ws_cargo = make_ws('cargo_pkg')
+        (ws_cargo / 'Cargo.toml').write_text('')
+        self.assertEqual(HybridBroker._project_hints(ws_cargo), ['server by default; macos/windows for native targets'])
+
+        # Combined layout preserves exact hint order
+        ws_all = make_ws('all_hints')
+        (ws_all / 'App.xcodeproj').mkdir()
+        (ws_all / 'src' / 'WinApp').mkdir(parents=True)
+        (ws_all / 'src' / 'WinApp' / 'WinApp.csproj').write_text('')
+        (ws_all / 'package.json').write_text('{}')
+        (ws_all / 'Cargo.toml').write_text('')
+        self.assertEqual(
+            HybridBroker._project_hints(ws_all),
+            [
+                'macos',
+                'windows',
+                'server-web (unless Electron/macOS/Windows native packaging is requested)',
+                'server by default; macos/windows for native targets',
+            ],
+        )
+
+    def test_device_only_latency_regression_on_200_src_subdirs(self):
+        ws = self.root / 'bench_ws'
+        src = ws / 'src'
+        src.mkdir(parents=True)
+        for i in range(200):
+            d = src / f'pkg_{i:03d}'
+            d.mkdir()
+            (d / 'index.ts').write_text('export const x = 1;\n')
+
+        bench_sid = self.g.create({'cwd': str(ws)})['id']
+        s = self.g.get(bench_sid)
+        s['running'] = True
+        s['messages'] = [
+            {'id': f'm{i}', 'role': 'assistant' if i % 2 else 'user', 'text': 'x' * 4000, 'tools': [{'name': 'cmd', 'output': 'y' * 4000}]}
+            for i in range(40)
+        ]
+        with self.g.lock:
+            self.g.active_sessions[bench_sid] = {'session': s, 'dirty': False, 'last_flush': time.monotonic()}
+        token, _ = self.b.begin(bench_sid, None)
+        try:
+            def legacy_inspect(sid):
+                cwd = Path(self.g.get(sid)['cwd'])
+                hints = []
+                if (cwd / 'Package.swift').is_file() or any(cwd.glob('*.xcodeproj')) or any(cwd.glob('*.xcworkspace')):
+                    hints.append('macos')
+                if any(cwd.glob('*.sln')) or any(cwd.glob('*.csproj')) or any(cwd.glob('src/*/*.csproj')) or (cwd / 'Directory.Build.props').is_file() or (cwd / 'build-manifest.json').is_file():
+                    hints.append('windows')
+                if (cwd / 'package.json').is_file():
+                    hints.append('server-web (unless Electron/macOS/Windows native packaging is requested)')
+                if (cwd / 'CMakeLists.txt').is_file() or (cwd / 'Cargo.toml').is_file():
+                    hints.append('server by default; macos/windows for native targets')
+                return {'devices': self.b.online_devices(sid), 'projectHints': hints}
+
+            runs = 20
+            t0 = time.perf_counter()
+            for _ in range(runs):
+                legacy_inspect(bench_sid)
+            legacy_ms = (time.perf_counter() - t0) * 1000.0 / runs
+
+            t0 = time.perf_counter()
+            for _ in range(runs):
+                self.b.inspect(bench_sid)
+            full_ms = (time.perf_counter() - t0) * 1000.0 / runs
+
+            t0 = time.perf_counter()
+            for _ in range(runs):
+                self.b.online_devices(bench_sid)
+            online_ms = (time.perf_counter() - t0) * 1000.0 / runs
+
+            t0 = time.perf_counter()
+            for _ in range(runs):
+                self.b.tool(token, 'inspect', {'devicesOnly': True})
+            devices_only_ms = (time.perf_counter() - t0) * 1000.0 / runs
+
+            self.assertLess(full_ms, legacy_ms)
+            self.assertLess(online_ms, legacy_ms / 10.0)
+            self.assertLess(devices_only_ms, legacy_ms / 10.0)
+            self.assertLess(online_ms, 1.0)
+            self.assertLess(devices_only_ms, 1.0)
+        finally:
+            self.b.finish(token)
+            with self.g.lock:
+                self.g.active_sessions.pop(bench_sid, None)
 
 
 if __name__ == '__main__':
