@@ -595,6 +595,104 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_conditional_poll_concurrent_mutation_and_deletion_during_offlock_sync(self):
+        import copy
+        from gateway import Failure
+
+        s = self.g.create({})
+        sid = s["id"]
+        cid = str(uuid.uuid4())
+        s["running"] = True
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u1", "role": "user", "text": "hi"},
+            {"id": "a1", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        with self.g.lock:
+            self.g.active_sessions[sid] = {"session": copy.deepcopy(s), "dirty": False, "last_flush": time.monotonic()}
+            self.g._save_locked(self.g.active_sessions[sid]["session"])
+            rev0 = self.g.active_sessions[sid]["session"]["revision"]
+
+        # Concurrent mutation while lock is released during _prepare_transcript_sync must return updated session, never stale 304
+        def mutate_during_sync(target_sid, target_cid):
+            with self.g.lock:
+                live = self.g.active_sessions[target_sid]["session"]
+                live["name"] = "Mutated Concurrently"
+                self.g._record_mutation_locked(live, True, force_flush=False)
+            return None
+
+        with mock.patch.object(self.g, "_prepare_transcript_sync", side_effect=mutate_during_sync):
+            result = self.g.refresh_live_transcript(sid, since_revision=rev0)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["name"], "Mutated Concurrently")
+        self.assertGreater(result["revision"], rev0)
+        rev1 = result["revision"]
+
+        # Concurrent deletion while lock is released during _prepare_transcript_sync must raise 404, never stale 304
+        def delete_during_sync(target_sid, target_cid):
+            with self.g.lock:
+                live = self.g.active_sessions[target_sid]["session"]
+                live["running"] = False
+                self.g._save_locked(live)
+            self.g.delete(target_sid)
+            return None
+
+        with mock.patch.object(self.g, "_prepare_transcript_sync", side_effect=delete_during_sync):
+            with self.assertRaises(Failure) as err:
+                self.g.refresh_live_transcript(sid, since_revision=rev1)
+        self.assertEqual(err.exception.status, 404)
+
+    def test_metadata_callers_use_summary_without_full_load_or_deepcopy(self):
+        import copy
+
+        sample = self.root / "meta-check.txt"
+        sample.write_text("hello", encoding="utf-8")
+        s = self.g.create({"cwd": str(self.root), "approvalMode": "turbo"})
+        sid = s["id"]
+        s["messages"] = [
+            {"id": f"m{i}", "role": "user" if i % 2 == 0 else "assistant", "text": "x" * 200}
+            for i in range(10)
+        ]
+        self.g.save(s)
+
+        # Idle session: metadata-only callers must not call _load_session_locked or copy.deepcopy
+        with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("idle metadata caller loaded full session")), \
+             mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("idle metadata caller deep-copied session")):
+            self.g.list_files(sid)
+            stream, _, _ = self.g.open_file(sid, str(sample))
+            with stream:
+                self.assertEqual(stream.read(), b"hello")
+            snap, _, _ = self.g.project_snapshot(sid)
+            snap.close()
+            self.g.upload(sid, "u.txt", "text/plain", io.BytesIO(b"abc"), 3)
+            self.g.followups.prepare(sid, {"text": "follow up", "references": [str(sample)]})
+            self.g.followups.dispatch_next(sid)
+
+        # Active session: metadata-only callers must not call _load_session_locked or copy.deepcopy
+        active_session = self.g.get(sid)
+        active_session["running"] = True
+        with self.g.lock:
+            self.g.active_sessions[sid] = {"session": copy.deepcopy(active_session), "dirty": False, "last_flush": time.monotonic()}
+            self.g._save_locked(self.g.active_sessions[sid]["session"])
+        with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("active metadata caller loaded full session")), \
+             mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("active metadata caller deep-copied session")):
+            self.g.list_files(sid)
+            stream, _, _ = self.g.open_file(sid, str(sample))
+            with stream:
+                self.assertEqual(stream.read(), b"hello")
+            self.g.upload(sid, "u2.txt", "text/plain", io.BytesIO(b"def"), 3)
+            self.g.followups.prepare(sid, {"text": "steer", "references": [str(sample)]})
+            self.g.followups.dispatch_next(sid)
+
+        # Delete on idle session also uses summary lookup without full session load
+        with self.g.lock:
+            live = self.g.active_sessions[sid]["session"]
+            live["running"] = False
+            self.g._save_locked(live)
+        with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("delete loaded full session")), \
+             mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("delete deep-copied session")):
+            self.g.delete(sid)
+
 
 if __name__ == "__main__":
     unittest.main()

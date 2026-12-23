@@ -111,6 +111,7 @@ class Gateway:
         self.turn_context = {}
         self._session_meta = {}
         self._session_revisions = {}
+        self._session_running = {}
         self._title_cache_lock = threading.Lock()
         self._meta_cache_sig = None
         self._meta_titles = {}
@@ -192,6 +193,7 @@ class Gateway:
         session["revision"] = session.get("revision", 0) + 1
         self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
         self._session_revisions[sid] = session["revision"]
+        self._session_running[sid] = bool(session.get("running"))
         self._sse_cache.pop(sid, None)
         self._persist_locked(session)
         entry = self.active_sessions.get(sid)
@@ -211,6 +213,7 @@ class Gateway:
         session["revision"] = session.get("revision", 0) + 1
         self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
         self._session_revisions[sid] = session["revision"]
+        self._session_running[sid] = bool(session.get("running"))
         self._sse_cache.pop(sid, None)
         if not is_active:
             self._persist_locked(session)
@@ -237,11 +240,40 @@ class Gateway:
         with self.lock:
             self._save_locked(session)
 
+    def _get_summary_locked(self, sid):
+        entry = self.active_sessions.get(sid)
+        if entry is not None:
+            s = entry["session"]
+            value = {
+                k: list(v) if isinstance(v, list) else v
+                for k, v in s.items()
+                if k not in ("messages", "inbox")
+            }
+            if "approvals" in value and isinstance(value["approvals"], list):
+                value["approvals"] = [dict(a) if isinstance(a, dict) else a for a in value["approvals"]]
+            self._normalize_session(value)
+        else:
+            row = self.db.execute("SELECT data FROM session_summaries WHERE id=?", (sid,)).fetchone()
+            if not row:
+                raise Failure(404, "会话不存在")
+            value = json.loads(row[0])
+            value.pop("inbox", None)
+            self._normalize_session(value)
+        self._session_meta[sid] = (value.get("conversationID") or "", bool(value.get("customName")))
+        self._session_revisions[sid] = value.get("revision", 0)
+        self._session_running[sid] = bool(value.get("running"))
+        return value
+
+    def get_summary(self, sid):
+        with self.lock:
+            return self._get_summary_locked(sid)
+
     def get(self, sid):
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
             self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = s.get("revision", 0)
+            self._session_running[sid] = bool(s.get("running"))
             value = copy.deepcopy(s) if is_active else s
             value["inbox"] = self.followups.snapshot(sid)
             return value
@@ -589,7 +621,7 @@ class Gateway:
         return json.loads(row[0])
 
     def upload(self, sid, name, mime, stream, size):
-        s = self.get(sid)
+        s = self.get_summary(sid)
         if not isinstance(name, str) or not name or len(name) > 255 or any(c in name for c in ("/", "\\", "\r", "\n", "\0")):
             raise Failure(400, "附件名称无效")
         if not 0 <= size <= MAX_FILE:
@@ -1150,32 +1182,111 @@ class Gateway:
         title = self._resolve_conversation_title(s["conversationID"])
         return self._apply_conversation_title(s, title)
 
-    def refresh_live_transcript(self, sid):
+    def refresh_live_transcript(self, sid, since_revision=None):
         with self.lock:
-            s, is_active = self._get_live_session_locked(sid)
-            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
-            self._session_revisions[sid] = s.get("revision", 0)
-            if not s.get("running"):
-                value = copy.deepcopy(s) if is_active else s
-                value["inbox"] = self.followups.snapshot(sid)
-                return value
-            cid = s.get("conversationID") or ""
-            custom_name = bool(s.get("customName"))
-            current_name = s.get("name") or ""
-            has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+            entry = self.active_sessions.get(sid)
+            if entry is not None:
+                s = entry["session"]
+                rev = s.get("revision", 0)
+                running = bool(s.get("running"))
+                self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                self._session_revisions[sid] = rev
+                self._session_running[sid] = running
+                if not running:
+                    if since_revision is not None and rev == since_revision:
+                        return None
+                    value = copy.deepcopy(s)
+                    value["inbox"] = self.followups.snapshot(sid)
+                    return value
+                cid = s.get("conversationID") or ""
+                custom_name = bool(s.get("customName"))
+                current_name = s.get("name") or ""
+                has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+            else:
+                if (
+                    since_revision is not None
+                    and self._session_revisions.get(sid) == since_revision
+                    and self._session_running.get(sid) is False
+                ):
+                    return None
+                if since_revision is not None:
+                    summary = self._get_summary_locked(sid)
+                    rev = summary.get("revision", 0)
+                    running = bool(summary.get("running"))
+                    if not running:
+                        if rev == since_revision:
+                            return None
+                        s = self._load_session_locked(sid)
+                        s["inbox"] = self.followups.snapshot(sid)
+                        return s
+                    cid = summary.get("conversationID") or ""
+                    custom_name = bool(summary.get("customName"))
+                    current_name = summary.get("name") or ""
+                    has_assistant = True
+                else:
+                    s = self._load_session_locked(sid)
+                    self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                    self._session_revisions[sid] = s.get("revision", 0)
+                    self._session_running[sid] = bool(s.get("running"))
+                    if not s.get("running"):
+                        s["inbox"] = self.followups.snapshot(sid)
+                        return s
+                    cid = s.get("conversationID") or ""
+                    custom_name = bool(s.get("customName"))
+                    current_name = s.get("name") or ""
+                    has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
         prepared = self._prepare_transcript_sync(sid, cid) if (cid and has_assistant) else None
         title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
         needs_fallback = (not custom_name and current_name in ("", "新会话"))
         with self.lock:
-            s, is_active = self._get_live_session_locked(sid)
+            entry = self.active_sessions.get(sid)
+            if entry is not None:
+                s = entry["session"]
+                if s.get("running") and (prepared is not None or title or needs_fallback):
+                    t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
+                    c_changed = self._apply_conversation_title(s, title)
+                    if t_changed or c_changed:
+                        self._record_mutation_locked(s, True, force_flush=False)
+                rev = s.get("revision", 0)
+                self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                self._session_revisions[sid] = rev
+                self._session_running[sid] = bool(s.get("running"))
+                if since_revision is not None and rev == since_revision:
+                    return None
+                value = copy.deepcopy(s)
+                value["inbox"] = self.followups.snapshot(sid)
+                return value
+            if since_revision is not None:
+                summary = self._get_summary_locked(sid)
+                live_running = bool(summary.get("running"))
+                live_custom_name = bool(summary.get("customName"))
+                live_name = summary.get("name") or ""
+                title_may_apply = bool(
+                    self.profile_home
+                    and summary.get("conversationID")
+                    and not live_custom_name
+                    and ((title and live_name != title[:120]) or live_name in ("", "新会话"))
+                )
+                if not live_running or (prepared is None and not title_may_apply):
+                    if summary.get("revision", 0) == since_revision:
+                        return None
+                    s = self._load_session_locked(sid)
+                    s["inbox"] = self.followups.snapshot(sid)
+                    return s
+            s = self._load_session_locked(sid)
             if s.get("running") and (prepared is not None or title or needs_fallback):
                 t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
                 c_changed = self._apply_conversation_title(s, title)
                 if t_changed or c_changed:
-                    self._record_mutation_locked(s, is_active, force_flush=not is_active)
-            value = copy.deepcopy(s) if is_active else s
-            value["inbox"] = self.followups.snapshot(sid)
-            return value
+                    self._record_mutation_locked(s, False, force_flush=True)
+            rev = s.get("revision", 0)
+            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+            self._session_revisions[sid] = rev
+            self._session_running[sid] = bool(s.get("running"))
+            if since_revision is not None and rev == since_revision:
+                return None
+            s["inbox"] = self.followups.snapshot(sid)
+            return s
 
     def sse_state(self, sid, last_revision=-1):
         with self.lock:
@@ -1200,6 +1311,7 @@ class Gateway:
             rev = s.get("revision", 0)
             running = bool(s.get("running"))
             self._session_revisions[sid] = rev
+            self._session_running[sid] = running
             if rev == last_revision:
                 return rev, running, None
             cached = self._sse_cache.get(sid)
@@ -1296,7 +1408,7 @@ class Gateway:
         process, terminal, failure, run_token = None, False, "", None
         build_token = None
         try:
-            s = self.get(sid)
+            s = self.get_summary(sid)
             # stdin keeps the prompt out of process listings; no shell interpolation.
             args = self.prefix + [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
                                   "--model", s["baseModel"], "--print-timeout", self.print_timeout]
@@ -1490,7 +1602,7 @@ class Gateway:
 
     def file_root(self, sid=None, scope="workspace", cwd=None, session=None):
         if session is None and sid:
-            session = self.get(sid)
+            session = self.get_summary(sid)
         workspace = Path(self.workspace(session["cwd"] if session else cwd))
         if scope == "workspace": return workspace
         if not session: raise Failure(400, "请先选择会话")
@@ -1545,7 +1657,7 @@ class Gateway:
         relative = Path(path)
         if relative.is_absolute() or ".." in relative.parts or "\x00" in path:
             raise Failure(403, "目录不在允许范围内")
-        session = self.get(sid) if sid else None
+        session = self.get_summary(sid) if sid else None
         root = self.file_root(sid, scope, cwd, session=session)
         if root is None:
             return {"root": "", "path": str(relative) if str(relative) != "." else "", "entries": []}
@@ -1619,7 +1731,7 @@ class Gateway:
             for fd in reversed(descriptors): os.close(fd)
 
     def open_file(self, sid, raw, directory=False):
-        s = self.get(sid)
+        s = self.get_summary(sid)
         cwd = Path(self.workspace(s["cwd"]))
         if not isinstance(raw, str) or "\x00" in raw or len(raw) > 8192:
             raise Failure(400, "文件路径无效")
@@ -1631,7 +1743,7 @@ class Gateway:
 
     def project_snapshot(self, sid, raw="", allow_running=False):
         import zipfile
-        session = self.get(sid)
+        session = self.get_summary(sid)
         if session["running"] and not allow_running: raise Failure(409, "请等待当前任务结束后同步项目")
         cwd = Path(self.workspace(session["cwd"]))
         requested = Path(raw) if raw else cwd
@@ -1683,7 +1795,7 @@ class Gateway:
 
     def delete(self, sid):
         with self.lock:
-            if self.get(sid)["running"] or sid in self.active:
+            if self.get_summary(sid)["running"] or sid in self.active:
                 raise Failure(409, "请先停止任务")
             self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
             self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
@@ -1694,6 +1806,7 @@ class Gateway:
             self.active_sessions.pop(sid, None)
             self._session_meta.pop(sid, None)
             self._session_revisions.pop(sid, None)
+            self._session_running.pop(sid, None)
             self.revision_cond.notify_all()
         with self._transcript_lock:
             self.transcript_state.pop(sid, None)
@@ -1830,8 +1943,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.events(sid, query)
                 if self.command == "GET" and action is None:
                     since_rev = self._parse_since_revision(query)
-                    s = gateway.refresh_live_transcript(sid)
-                    if since_rev is not None and s["revision"] == since_rev:
+                    s = gateway.refresh_live_transcript(sid, since_revision=since_rev)
+                    if s is None:
                         self.send_response(304)
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
