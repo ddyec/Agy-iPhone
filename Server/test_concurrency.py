@@ -595,6 +595,109 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_delayed_sqlite_commit_does_not_block_active_get_or_sse_state(self):
+        """Delaying SQLite COMMIT during a checkpoint must not block get() or sse_state() on active sessions."""
+        s = self.g.create({})
+        sid = s["id"]
+        self.g.checkpoint_interval = 60.0
+
+        release_run = threading.Event()
+        orig_run = self.g.run
+
+        def controlled_run(run_sid, prompt):
+            release_run.wait(timeout=5)
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(run_sid)
+                live["running"] = False
+                live["approvals"] = []
+                live["modified"] = time.time()
+                snap = self.g._stage_save_locked(live)
+                self.g.active_sessions.pop(run_sid, None)
+                self.g.active.discard(run_sid)
+                self.g.stopping.discard(run_sid)
+            self.g._persist_snapshot(snap)
+
+        self.g.run = controlled_run
+        commit_started = threading.Event()
+        allow_commit = threading.Event()
+        delay_active = threading.Event()
+
+        def trace_cb(sql):
+            if delay_active.is_set() and sql.strip().upper() == "COMMIT":
+                commit_started.set()
+                allow_commit.wait(timeout=5)
+
+        try:
+            self.g.submit(sid, {"text": "stream", "requestID": str(uuid.uuid4())})
+            # Warm inbox snapshot cache and verify session is active.
+            initial = self.g.get(sid)
+            self.assertTrue(initial["running"])
+            self.assertIn(sid, self.g.active_sessions)
+
+            # Force next ingest to trigger a periodic checkpoint commit.
+            self.g.active_sessions[sid]["last_flush"] -= 120.0
+            self.g.db.set_trace_callback(trace_cb)
+            delay_active.set()
+
+            ingest_errors = []
+
+            def run_checkpoint_ingest():
+                try:
+                    self.g.ingest(
+                        sid,
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 0,
+                                "step_type": "agent_response",
+                                "text_delta": "checkpoint-payload",
+                            },
+                        },
+                    )
+                except Exception as exc:
+                    ingest_errors.append(exc)
+
+            t = threading.Thread(target=run_checkpoint_ingest, daemon=True)
+            t.start()
+            self.assertTrue(commit_started.wait(timeout=2), "Checkpoint did not reach SQLite COMMIT")
+
+            # While SQLite COMMIT is blocked, self.g.lock must be free and active readers must not block.
+            acquired = self.g.lock.acquire(blocking=False)
+            self.assertTrue(acquired, "Gateway.lock was still held during SQLite COMMIT")
+            if acquired:
+                self.g.lock.release()
+
+            t0 = time.perf_counter()
+            live_get = self.g.get(sid)
+            get_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(get_ms, 150.0, f"get() blocked during SQLite COMMIT: {get_ms:.1f} ms")
+            self.assertEqual(live_get["messages"][-1]["text"], "checkpoint-payload")
+
+            t1 = time.perf_counter()
+            rev, running, payload = self.g.sse_state(sid, -1)
+            sse_ms = (time.perf_counter() - t1) * 1000.0
+            self.assertLess(sse_ms, 150.0, f"sse_state() blocked during SQLite COMMIT: {sse_ms:.1f} ms")
+            self.assertTrue(running)
+            self.assertEqual(rev, live_get["revision"])
+            self.assertIsNotNone(payload)
+            self.assertEqual(json.loads(payload.decode()[6:])["messages"][-1]["text"], "checkpoint-payload")
+
+            # Unblock commit and verify persistence completes cleanly.
+            delay_active.clear()
+            allow_commit.set()
+            t.join(timeout=3)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(ingest_errors, [])
+            with self.g._db_lock:
+                persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertEqual(persisted["messages"][-1]["text"], "checkpoint-payload")
+        finally:
+            delay_active.clear()
+            allow_commit.set()
+            release_run.set()
+            self.g.db.set_trace_callback(None)
+            self.g.run = orig_run
+
 
 if __name__ == "__main__":
     unittest.main()

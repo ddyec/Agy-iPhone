@@ -509,6 +509,138 @@ class GatewayTests(unittest.TestCase):
         finally:
             upgraded.db.close()
 
+    def test_persist_snapshot_skips_stale_revision_out_of_order(self):
+        s = self.g.create({})
+        sid = s["id"]
+        with self.g.lock:
+            s1, _ = self.g._get_live_session_locked(sid)
+            s1["name"] = "Revision One"
+            snap_old = self.g._stage_save_locked(s1)
+            s1["name"] = "Revision Two"
+            snap_new = self.g._stage_save_locked(s1)
+
+        self.assertGreater(snap_new["revision"], snap_old["revision"])
+        # Commit newer revision first, then attempt to commit stale snapshot.
+        self.assertTrue(self.g._persist_snapshot(snap_new))
+        self.assertFalse(self.g._persist_snapshot(snap_old))
+
+        with self.g._db_lock:
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+        self.assertEqual(persisted["name"], "Revision Two")
+        self.assertEqual(persisted["revision"], snap_new["revision"])
+        self.assertEqual(self.g.get(sid)["name"], "Revision Two")
+
+    def test_read_your_own_writes_during_inflight_turn_completion(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        try:
+            self.g.submit(sid, {"text": "work", "requestID": str(uuid.uuid4())})
+            self.assertIn(sid, self.g.active_sessions)
+            # Simulate turn completion staging the snapshot and popping active_sessions before commit finishes.
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["messages"][-1]["text"] = "final output"
+                live["running"] = False
+                live["modified"] = time.time() + 10
+                snap = self.g._stage_save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+
+            # SQLite still has running=True until _persist_snapshot commits.
+            with self.g._db_lock:
+                db_row = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertTrue(db_row["running"])
+
+            # Concurrent readers must observe the completed state via _pending_saves.
+            got = self.g.get(sid)
+            self.assertFalse(got["running"])
+            self.assertEqual(got["messages"][-1]["text"], "final output")
+
+            all_sessions = {item["id"]: item for item in self.g.sessions()}
+            self.assertFalse(all_sessions[sid]["running"])
+            self.assertEqual(all_sessions[sid]["messages"][-1]["text"], "final output")
+
+            summaries = {item["id"]: item for item in self.g.session_summaries()}
+            self.assertFalse(summaries[sid]["running"])
+
+            rev, running, payload = self.g.sse_state(sid, -1)
+            self.assertFalse(running)
+            self.assertEqual(rev, snap["revision"])
+            self.assertEqual(json.loads(payload.decode()[6:])["messages"][-1]["text"], "final output")
+
+            # After commit finishes, _pending_saves is cleared and SQLite is updated.
+            self.assertTrue(self.g._persist_snapshot(snap))
+            self.assertNotIn(sid, self.g._pending_saves)
+            with self.g._db_lock:
+                db_row_after = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertFalse(db_row_after["running"])
+            self.assertEqual(db_row_after["messages"][-1]["text"], "final output")
+        finally:
+            self.g.run = orig_run
+
+    def test_delete_prevents_inflight_snapshot_resurrection(self):
+        s = self.g.create({})
+        sid = s["id"]
+        with self.g.lock:
+            live, _ = self.g._get_live_session_locked(sid)
+            live["name"] = "In-Flight Update"
+            inflight_snap = self.g._stage_save_locked(live)
+
+        # Delete happens while inflight_snap has not yet been persisted.
+        self.g.delete(sid)
+        self.assertNotIn(sid, self.g._pending_saves)
+
+        # Late persistence of the in-flight snapshot must be skipped and not resurrect the session.
+        self.assertFalse(self.g._persist_snapshot(inflight_snap))
+        self.assertNotIn(sid, self.g._pending_saves)
+        with self.g._db_lock:
+            self.assertIsNone(self.g.db.execute("SELECT id FROM sessions WHERE id=?", (sid,)).fetchone())
+            self.assertIsNone(self.g.db.execute("SELECT id FROM session_summaries WHERE id=?", (sid,)).fetchone())
+        with self.assertRaises(Failure) as err:
+            self.g.get(sid)
+        self.assertEqual(err.exception.status, 404)
+
+    def test_checkpoint_commit_error_restores_dirty_flag(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        try:
+            self.g.submit(sid, {"text": "checkpoint", "requestID": str(uuid.uuid4())})
+            with self.g.lock:
+                self.g.active_sessions[sid]["last_flush"] -= 120.0
+                live, is_active = self.g._get_live_session_locked(sid)
+                live["messages"][-1]["text"] = "unsaved"
+                snap = self.g._record_mutation_locked(live, is_active, force_flush=False)
+                self.assertIsNotNone(snap)
+                self.assertFalse(self.g.active_sessions[sid]["dirty"])
+
+            class FailingDBProxy:
+                def execute(self, *args, **kwargs):
+                    raise sqlite3.OperationalError("simulated disk error")
+                def commit(self):
+                    raise sqlite3.OperationalError("simulated disk error")
+
+            orig_db = self.g.db
+            self.g.db = FailingDBProxy()
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.g._persist_snapshot(snap, mark_dirty_on_error=True)
+            finally:
+                self.g.db = orig_db
+
+            self.assertTrue(self.g.active_sessions[sid]["dirty"])
+        finally:
+            self.g.run = orig_run
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+
 
 if __name__ == "__main__":
     unittest.main()
