@@ -233,7 +233,7 @@ struct NativeMarkdown: View, Equatable {
                             .id(outputMode + language)
                     }
                 case .table(let rows):
-                    NativeMarkdownTable(rows: rows)
+                    NativeMarkdownTable(rows: rows).equatable()
                 }
             }
             if !streaming {
@@ -244,22 +244,11 @@ struct NativeMarkdown: View, Equatable {
     }
 }
 
-struct NativeMarkdownTable: View {
+struct NativeMarkdownTable: View, Equatable {
     let rows: [[String]]
 
-    private var columnCount: Int {
-        rows.map(\.count).max() ?? 0
-    }
-
     private var columnWidths: [CGFloat] {
-        guard columnCount > 0 else { return [] }
-        return (0..<columnCount).map { column in
-            let maxScore = rows.map { row -> CGFloat in
-                guard column < row.count else { return 0 }
-                return estimatedWidth(row[column])
-            }.max() ?? 0
-            return min(260, max(96, ceil(maxScore) + 24))
-        }
+        NativeMarkdownTableCache.shared.columnWidths(for: rows)
     }
 
     var body: some View {
@@ -311,13 +300,11 @@ struct NativeMarkdownTable: View {
 
     private func tableCellText(_ raw: String, isHeader: Bool) -> some View {
         let content: Text
-        if let parsed = try? AttributedString(
-            markdown: NativeDownloadLinks.normalizedMarkdown(raw),
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
+        switch NativeMarkdownTableCache.shared.cellContent(for: raw) {
+        case .attributed(let parsed):
             content = Text(parsed)
-        } else {
-            content = Text(raw)
+        case .plain(let plain):
+            content = Text(plain)
         }
         return content
             .font(isHeader ? .footnote.weight(.semibold) : .footnote)
@@ -325,22 +312,6 @@ struct NativeMarkdownTable: View {
             .multilineTextAlignment(.leading)
             .lineSpacing(2)
             .textSelection(.enabled)
-    }
-
-    private func estimatedWidth(_ raw: String) -> CGFloat {
-        let stripped = raw
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "__", with: "")
-            .replacingOccurrences(of: "`", with: "")
-        var width: CGFloat = 0
-        for scalar in stripped.unicodeScalars {
-            if scalar.value >= 0x2E80 {
-                width += 15.5
-            } else {
-                width += 8.2
-            }
-        }
-        return width
     }
 }
 
