@@ -42,7 +42,7 @@ struct NativeDownloadedFile: View {
                         defer { saving = false }
                         do {
                             let source = url
-                            let destination = try await Task.detached { try NativeLocalFileStore.export(source, to: folder) }.value
+                            let destination = try await NativeLocalFileStore.exportAsync(source, to: folder)
                             saved = "已写入所选文件夹：" + destination.lastPathComponent
                         } catch { issue = "保存失败：" + error.localizedDescription }
                     }
@@ -69,28 +69,30 @@ private struct NativeExportPicker: UIViewControllerRepresentable {
     }
 }
 struct AGYLocalDownloads: View {
-    @State private var files: [URL] = []
+    @State private var files: [NativeLocalFileEntry] = []
+    @State private var loading = false
+    @State private var requestID = UUID()
     @State private var preview: PreviewDocument?
     @State private var issue: String?
     var body: some View {
         List {
             Text("文件 App → 我的 iPhone → AGY → 下载").font(.caption).foregroundStyle(.secondary)
             if let issue { Text(issue).foregroundStyle(.red) }
-            if files.isEmpty { Text("尚无本机下载").foregroundStyle(.secondary) }
-            ForEach(files, id: \.self) { file in
-                let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                Button { preview = PreviewDocument(url: file) } label: {
+            if loading && files.isEmpty { ProgressView("正在读取本机下载…") }
+            else if files.isEmpty { Text("尚无本机下载").foregroundStyle(.secondary) }
+            ForEach(files) { file in
+                Button { preview = PreviewDocument(url: file.url) } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "doc.text")
                             .foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(file.lastPathComponent)
+                            Text(file.name)
                                 .foregroundStyle(.primary)
                                 .lineLimit(2)
                             Text(AGYFilePresentation.metadataLine(
                                 directory: false,
-                                size: Int64(values?.fileSize ?? 0),
-                                modified: values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                                size: file.size,
+                                modified: file.modifiedTimestamp
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -100,12 +102,26 @@ struct AGYLocalDownloads: View {
                 }
             }
         }.navigationTitle("本机已下载")
-            .task { load() }.refreshable { load() }
+            .task { await load() }
+            .refreshable { await load() }
             .sheet(item: $preview) { NativeDownloadedFile(url: $0.url) }
     }
-    private func load() {
-        do { files = try NativeLocalFileStore.list(); issue = nil }
-        catch { issue = error.localizedDescription }
+    @MainActor private func load() async {
+        let token = UUID()
+        requestID = token
+        loading = true
+        defer { if requestID == token { loading = false } }
+        do {
+            let loaded = try await NativeLocalFileStore.listEntriesAsync()
+            guard !Task.isCancelled, requestID == token else { return }
+            files = loaded
+            issue = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, requestID == token else { return }
+            issue = error.localizedDescription
+        }
     }
 }
 private struct NativeQuickLook: UIViewControllerRepresentable {

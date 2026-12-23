@@ -1,6 +1,6 @@
 import Foundation
 
-enum NativeLocalFileError: LocalizedError {
+enum NativeLocalFileError: LocalizedError, Sendable {
     case missingSource, missingDestination, incompleteCopy
     var errorDescription: String? {
         switch self {
@@ -10,13 +10,68 @@ enum NativeLocalFileError: LocalizedError {
         }
     }
 }
+
+struct NativeLocalFileEntry: Hashable, Identifiable, Sendable {
+    let url: URL
+    let size: Int64
+    let modified: Date?
+
+    var id: URL { url }
+    var name: String { url.lastPathComponent }
+    var modifiedTimestamp: Double { modified?.timeIntervalSince1970 ?? 0 }
+}
+
+actor NativeLocalFileStoreWorker {
+    static let shared = NativeLocalFileStoreWorker()
+
+    private(set) var lastOperationRanOnMainThread = false
+
+    func persist(_ source: URL, name: String, folder: URL?) throws -> URL {
+        lastOperationRanOnMainThread = Thread.isMainThread
+        try Task.checkCancellation()
+        return try NativeLocalFileStore.persist(source, name: name, folder: folder ?? NativeLocalFileStore.downloads)
+    }
+
+    func persistAndRemoveSource(_ source: URL, name: String, folder: URL?) throws -> URL {
+        lastOperationRanOnMainThread = Thread.isMainThread
+        defer { try? FileManager.default.removeItem(at: source) }
+        try Task.checkCancellation()
+        return try NativeLocalFileStore.persist(source, name: name, folder: folder ?? NativeLocalFileStore.downloads)
+    }
+
+    func export(_ source: URL, to folder: URL) throws -> URL {
+        lastOperationRanOnMainThread = Thread.isMainThread
+        try Task.checkCancellation()
+        return try NativeLocalFileStore.export(source, to: folder)
+    }
+
+    func listEntries(folder: URL?) throws -> [NativeLocalFileEntry] {
+        lastOperationRanOnMainThread = Thread.isMainThread
+        try Task.checkCancellation()
+        return try NativeLocalFileStore.listEntries(folder: folder ?? NativeLocalFileStore.downloads)
+    }
+
+    func removeItem(at url: URL) {
+        lastOperationRanOnMainThread = Thread.isMainThread
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 enum NativeLocalFileStore {
+    static let worker = NativeLocalFileStoreWorker.shared
+
     static var downloads: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("下载", isDirectory: true)
     }
     static func persist(_ source: URL, name: String, folder: URL = downloads) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return try copyVerified(source, name: name, folder: folder)
+    }
+    static func persistAsync(_ source: URL, name: String, folder: URL? = nil) async throws -> URL {
+        try await worker.persist(source, name: name, folder: folder)
+    }
+    static func persistAndRemoveTemporary(_ source: URL, name: String, folder: URL? = nil) async throws -> URL {
+        try await worker.persistAndRemoveSource(source, name: name, folder: folder)
     }
     static func export(_ source: URL, to folder: URL) throws -> URL {
         let access = folder.startAccessingSecurityScopedResource()
@@ -29,6 +84,12 @@ enum NativeLocalFileStore {
         if let coordinationError { throw coordinationError }
         guard let result else { throw NativeLocalFileError.missingDestination }
         return try result.get()
+    }
+    static func exportAsync(_ source: URL, to folder: URL) async throws -> URL {
+        try await worker.export(source, to: folder)
+    }
+    static func removeTemporaryAsync(at url: URL) async {
+        await worker.removeItem(at: url)
     }
     private static func copyVerified(_ source: URL, name: String, folder: URL) throws -> URL {
         let manager = FileManager.default
@@ -60,14 +121,39 @@ enum NativeLocalFileStore {
         }
         throw CocoaError(.fileWriteFileExists)
     }
+    static func listEntries(folder: URL = downloads) throws -> [NativeLocalFileEntry] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: folder.path) else { return [] }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        let urls = try manager.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        )
+        var entries: [NativeLocalFileEntry] = []
+        entries.reserveCapacity(urls.count)
+        for url in urls {
+            try Task.checkCancellation()
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { continue }
+            entries.append(NativeLocalFileEntry(
+                url: url,
+                size: Int64(values.fileSize ?? 0),
+                modified: values.contentModificationDate
+            ))
+        }
+        entries.sort {
+            let left = $0.modified ?? .distantPast
+            let right = $1.modified ?? .distantPast
+            if left != right { return left > right }
+            return $0.url.lastPathComponent < $1.url.lastPathComponent
+        }
+        return entries
+    }
+    static func listEntriesAsync(folder: URL? = nil) async throws -> [NativeLocalFileEntry] {
+        try await worker.listEntries(folder: folder)
+    }
     static func list(folder: URL = downloads) throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey], options: [.skipsHiddenFiles])
-            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-            .sorted {
-                let left = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let right = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return left > right
-            }
+        try listEntries(folder: folder).map(\.url)
     }
 }
