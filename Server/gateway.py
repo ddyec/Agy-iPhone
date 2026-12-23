@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -1618,6 +1619,48 @@ class Gateway:
         finally:
             for fd in reversed(descriptors): os.close(fd)
 
+    def _open_checked_dir(self, cwd, raw, allowed, artifacts_root=None):
+        if not isinstance(raw, str) or "\x00" in raw or len(raw) > 8192:
+            raise Failure(400, "文件路径无效")
+        requested = Path(raw)
+        if ".." in requested.parts:
+            raise Failure(403, "文件路径不能包含父目录跳转")
+        target = requested if requested.is_absolute() else cwd / requested
+        target = Path(os.path.abspath(target))
+        base, components = None, None
+        for root in allowed:
+            if root == target or root in target.parents:
+                base, components = root, target.relative_to(root).parts
+                break
+            for prefix in reversed((target,) + tuple(target.parents)):
+                try:
+                    canonical = prefix.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if canonical == root:
+                    base, components = root, target.relative_to(prefix).parts
+                    break
+                if root in canonical.parents:
+                    break
+            if base is not None: break
+        if base is None: raise Failure(403, "文件不在此会话的允许范围")
+        if any(part in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"} for part in components):
+            raise Failure(403, "不能访问凭据或内部配置目录")
+        descriptors = []
+        try:
+            anchor = base
+            prefix = ()
+            if artifacts_root is not None and base == artifacts_root:
+                anchor = self.profile_home
+                prefix = base.relative_to(anchor).parts
+            fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(fd)
+            for part in prefix + components:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd); descriptors.append(fd)
+            return descriptors.pop()
+        except OSError: raise Failure(404, "文件不存在、不可读或为符号链接")
+        finally:
+            for fd in reversed(descriptors): os.close(fd)
+
     def open_file(self, sid, raw, directory=False):
         s = self.get(sid)
         cwd = Path(self.workspace(s["cwd"]))
@@ -1640,46 +1683,112 @@ class Gateway:
             target = cwd
         if ".." in target.parts or not (target == cwd or cwd in target.parents):
             raise Failure(403, "只能同步当前会话的项目目录")
-        self._open_checked_file(cwd, str(target), [cwd], directory=True)
-        relative_root = target.relative_to(cwd)
+        root_fd = self._open_checked_dir(cwd, str(target), [cwd])
         excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".build", ".swiftpm", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
         private_roots = [self.directory.resolve()] + ([self.profile_home] if self.profile_home else [])
-        archive = tempfile.TemporaryFile(mode="w+b")
+        private_checks = [(str(p), str(p).rstrip(os.sep) + os.sep) for p in private_roots]
+        root_prefix = str(target).rstrip(os.sep) + os.sep
+        archive = None
         total, count = 0, 0
-        queue = [relative_root]
+        stack = [[root_fd, "", root_prefix, None]]
         try:
+            archive = tempfile.TemporaryFile(mode="w+b")
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
-                while queue:
-                    directory = queue.pop()
-                    listing = self._list_dir(cwd, path=str(directory))
-                    for entry in listing["entries"]:
-                        name = entry["name"]
-                        candidate = Path(entry["path"])
-                        if any(private == candidate or private in candidate.parents for private in private_roots): continue
-                        if name in excluded or name.startswith(".env") or name.endswith((".pem", ".key", ".pfx", ".p12")): continue
+                while stack:
+                    frame = stack[-1]
+                    dir_fd, arc_prefix, full_prefix, pending = frame
+                    if pending is not None:
+                        if not pending:
+                            stack.pop()
+                            os.close(dir_fd)
+                            continue
+                        child_name = pending.pop()
+                        try:
+                            child_fd = os.open(child_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            raise Failure(404, "目录不存在")
+                        except OSError:
+                            raise Failure(403, "目录不可读或含有符号链接")
+                        stack.append([child_fd, f"{arc_prefix}{child_name}/", f"{full_prefix}{child_name}{os.sep}", None])
+                        continue
+                    entries = []
+                    raw_entries = 0
+                    try:
+                        with os.scandir(dir_fd) as iterator:
+                            for entry in iterator:
+                                raw_entries += 1
+                                if raw_entries > 5000:
+                                    raise Failure(413, "目录超过 5000 项，请选择更小的目录")
+                                metadata = entry.stat(follow_symlinks=False)
+                                is_dir = stat.S_ISDIR(metadata.st_mode)
+                                if not (is_dir or stat.S_ISREG(metadata.st_mode)):
+                                    continue
+                                entries.append((is_dir, entry.name))
+                    except FileNotFoundError:
+                        raise Failure(404, "目录不存在")
+                    except OSError:
+                        raise Failure(403, "目录不可读或含有符号链接")
+                    entries.sort(key=lambda e: (not e[0], e[1].casefold()))
+                    subdirs = []
+                    for is_dir, name in entries:
+                        candidate = full_prefix + name
+                        if any(candidate == p or candidate.startswith(pp) for p, pp in private_checks):
+                            continue
+                        if name in excluded or name.startswith(".env") or name.endswith((".pem", ".key", ".pfx", ".p12")):
+                            continue
                         count += 1
-                        if count > 5000: raise Failure(413, "项目快照最多 5000 项，请选择更小的项目目录")
-                        relative = directory/name
-                        if entry["directory"]:
-                            queue.append(relative)
-                            output.writestr(relative.relative_to(relative_root).as_posix()+"/", b"")
+                        if count > 5000:
+                            raise Failure(413, "项目快照最多 5000 项，请选择更小的项目目录")
+                        arc_name = f"{arc_prefix}{name}"
+                        if is_dir:
+                            subdirs.append(name)
+                            output.writestr(arc_name + "/", b"")
                         else:
-                            stream, _, size = self._open_checked_file(cwd, str(cwd/relative), [cwd])
+                            file_fd = None
+                            try:
+                                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                                metadata = os.fstat(file_fd)
+                            except OSError:
+                                if file_fd is not None:
+                                    os.close(file_fd)
+                                raise Failure(404, "文件不存在、不可读或为符号链接")
+                            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE:
+                                os.close(file_fd)
+                                raise Failure(413, "只支持下载 25 MB 内的普通文件")
+                            try:
+                                stream = os.fdopen(file_fd, "rb")
+                            except BaseException:
+                                os.close(file_fd)
+                                raise
                             with stream:
+                                size = metadata.st_size
                                 total += size
-                                if total > MAX_FILE: raise Failure(413, "项目快照最多 25 MiB，请选择更小的项目目录")
-                                with output.open(relative.relative_to(relative_root).as_posix(), "w") as destination:
+                                if total > MAX_FILE:
+                                    raise Failure(413, "项目快照最多 25 MiB，请选择更小的项目目录")
+                                with output.open(arc_name, "w") as destination:
                                     left = size
                                     while left:
                                         chunk = stream.read(min(65536, left))
-                                        if not chunk: raise Failure(409, "项目文件正在变化，请停止编辑后重新同步")
-                                        destination.write(chunk); left -= len(chunk)
+                                        if not chunk:
+                                            raise Failure(409, "项目文件正在变化，请停止编辑后重新同步")
+                                        destination.write(chunk)
+                                        left -= len(chunk)
+                    if subdirs:
+                        frame[3] = subdirs
+                    else:
+                        stack.pop()
+                        os.close(dir_fd)
             size = archive.tell()
             if size > MAX_FILE: raise Failure(413, "项目快照 ZIP 超过 25 MiB")
             archive.seek(0)
             return archive, "project-snapshot.zip", size
         except BaseException:
-            archive.close(); raise
+            if archive is not None:
+                archive.close()
+            raise
+        finally:
+            while stack:
+                os.close(stack.pop()[0])
 
     def delete(self, sid):
         with self.lock:

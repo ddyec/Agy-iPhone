@@ -1,15 +1,19 @@
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 
+import gateway as gateway_module
 from gateway import Gateway, Server, Failure
 from test_gateway import FAKE
 
@@ -237,6 +241,192 @@ class FilesTests(unittest.TestCase):
             self.assertEqual(reopened.get(sid)['id'], sid)
         finally:
             reopened.db.close()
+
+    def test_project_snapshot_deterministic_lifo_order_and_exclusions(self):
+        project = self.root/'ordered'
+        (project/'a'/'a1').mkdir(parents=True)
+        (project/'a'/'a2').mkdir(parents=True)
+        (project/'a'/'af.txt').write_text('af')
+        (project/'B').mkdir()
+        (project/'B'/'bf.txt').write_text('bf')
+        (project/'f2.txt').write_text('f2')
+        (project/'F1.txt').write_text('f1')
+        # Excluded directories, files, symlinks, and private profile root
+        (project/'.git').mkdir(); (project/'.git'/'config').write_text('x')
+        (project/'__pycache__').mkdir(); (project/'__pycache__'/'m.pyc').write_bytes(b'x')
+        (project/'.env.local').write_text('secret')
+        (project/'cert.key').write_text('secret')
+        (project/'bundle.pfx').write_text('secret')
+        (project/'cert.p12').write_text('secret')
+        (project/'file_link.txt').symlink_to(project/'f2.txt')
+        (project/'dir_link').symlink_to(project/'B', target_is_directory=True)
+        profile = project/'private-profile'; profile.mkdir()
+        (profile/'secret.txt').write_text('nope')
+        self.g.profile_home = profile.resolve()
+
+        stream, name, _ = self.g.project_snapshot(self.session['id'], str(project))
+        self.assertEqual(name, 'project-snapshot.zip')
+        with stream, zipfile.ZipFile(stream) as archive:
+            self.assertEqual(
+                archive.namelist(),
+                [
+                    'a/',
+                    'B/',
+                    'F1.txt',
+                    'f2.txt',
+                    'B/bf.txt',
+                    'a/a1/',
+                    'a/a2/',
+                    'a/af.txt',
+                ],
+            )
+            self.assertEqual(archive.read('B/bf.txt'), b'bf')
+            self.assertEqual(archive.read('a/af.txt'), b'af')
+
+    def test_project_snapshot_enforces_limits_and_mid_read_shrink(self):
+        sid = self.session['id']
+        # 1. Raw directory entry limit (> 5000 entries in a single directory)
+        crowded = self.root/'crowded'; crowded.mkdir()
+        for i in range(5001):
+            (crowded/f'f{i}.txt').write_bytes(b'')
+        with self.assertRaises(Failure) as err:
+            self.g.project_snapshot(sid, str(crowded))
+        self.assertEqual(err.exception.status, 413)
+
+        # 2. Total snapshot item limit (> 5000 across multiple directories)
+        split = self.root/'split'
+        d1 = split/'d1'; d1.mkdir(parents=True)
+        d2 = split/'d2'; d2.mkdir(parents=True)
+        for i in range(2600):
+            (d1/f'a{i}.txt').write_bytes(b'')
+        for i in range(2500):
+            (d2/f'b{i}.txt').write_bytes(b'')
+        with self.assertRaises(Failure) as err:
+            self.g.project_snapshot(sid, str(split))
+        self.assertEqual(err.exception.status, 413)
+
+        # 3. Per-file and total size limits (patched MAX_FILE for speed)
+        sized = self.root/'sized'; sized.mkdir()
+        (sized/'big.bin').write_bytes(b'x' * 200)
+        with mock.patch.object(gateway_module, 'MAX_FILE', 100):
+            with self.assertRaises(Failure) as err:
+                self.g.project_snapshot(sid, str(sized))
+            self.assertEqual(err.exception.status, 413)
+
+        (sized/'big.bin').unlink()
+        (sized/'a.bin').write_bytes(b'x' * 60)
+        (sized/'b.bin').write_bytes(b'y' * 60)
+        with mock.patch.object(gateway_module, 'MAX_FILE', 100):
+            with self.assertRaises(Failure) as err:
+                self.g.project_snapshot(sid, str(sized))
+            self.assertEqual(err.exception.status, 413)
+
+        # 4. Mid-read file shrink -> Failure(409)
+        shrinking = self.root/'shrinking'; shrinking.mkdir()
+        (shrinking/'data.txt').write_bytes(b'abcdefghij')
+        real_fdopen = os.fdopen
+        def short_fdopen(fd, mode='rb', *args, **kwargs):
+            f = real_fdopen(fd, mode, *args, **kwargs)
+            class ShortReader:
+                def __enter__(self): return self
+                def __exit__(self, *exc): f.close()
+                def read(self, n=-1): return b''
+            return ShortReader()
+        with mock.patch('gateway.os.fdopen', side_effect=short_fdopen):
+            with self.assertRaises(Failure) as err:
+                self.g.project_snapshot(sid, str(shrinking))
+            self.assertEqual(err.exception.status, 409)
+
+    def test_project_snapshot_maps_os_errors_and_closes_all_descriptors(self):
+        sid = self.session['id']
+        project = self.root/'fdcheck'
+        for i in range(10):
+            d = project/f'sib_{i}'/'child'
+            d.mkdir(parents=True)
+            (d/'file.txt').write_text(f'v{i}')
+
+        real_open = os.open
+        real_close = os.close
+        open_dir_fds = set()
+        peak_dir_fds = 0
+
+        def track_open(path, flags, *args, **kwargs):
+            nonlocal peak_dir_fds
+            fd = real_open(path, flags, *args, **kwargs)
+            if (flags & os.O_DIRECTORY) and not (flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT)):
+                open_dir_fds.add(fd)
+                peak_dir_fds = max(peak_dir_fds, len(open_dir_fds))
+            return fd
+
+        def track_close(fd):
+            open_dir_fds.discard(fd)
+            return real_close(fd)
+
+        # Normal success: zero leaked FDs and peak open dir FDs bounded by depth (<= 4)
+        with mock.patch('gateway.os.open', side_effect=track_open), \
+             mock.patch('gateway.os.close', side_effect=track_close):
+            stream, _, _ = self.g.project_snapshot(sid, str(project))
+            stream.close()
+        self.assertEqual(open_dir_fds, set())
+        self.assertLessEqual(peak_dir_fds, 4)
+
+        # Directory OSError (e.g. ELOOP / EACCES) -> Failure(403) and zero leaked FDs
+        def fail_child_dir(path, flags, *args, **kwargs):
+            if path == 'child' and (flags & os.O_DIRECTORY):
+                raise PermissionError('unreadable dir')
+            return track_open(path, flags, *args, **kwargs)
+
+        with mock.patch('gateway.os.open', side_effect=fail_child_dir), \
+             mock.patch('gateway.os.close', side_effect=track_close):
+            with self.assertRaises(Failure) as err:
+                self.g.project_snapshot(sid, str(project))
+            self.assertEqual(err.exception.status, 403)
+        self.assertEqual(open_dir_fds, set())
+
+        # File OSError (e.g. symlink swap / ELOOP) -> Failure(404) and zero leaked FDs
+        def fail_file_open(path, flags, *args, **kwargs):
+            if path == 'file.txt' and not (flags & os.O_DIRECTORY):
+                raise OSError('symlink or unreadable')
+            return track_open(path, flags, *args, **kwargs)
+
+        with mock.patch('gateway.os.open', side_effect=fail_file_open), \
+             mock.patch('gateway.os.close', side_effect=track_close):
+            with self.assertRaises(Failure) as err:
+                self.g.project_snapshot(sid, str(project))
+            self.assertEqual(err.exception.status, 404)
+        self.assertEqual(open_dir_fds, set())
+
+    def test_project_snapshot_opens_each_directory_and_file_once_via_dirfd(self):
+        project = self.root/'deep-proj'
+        dir_count = 0
+        file_count = 0
+        for a in range(2):
+            for b in range(2):
+                for c in range(2):
+                    leaf = project/f'a{a}'/f'b{b}'/f'c{c}'
+                    leaf.mkdir(parents=True)
+                    for f in range(3):
+                        (leaf/f'f{f}.txt').write_text('ok')
+                        file_count += 1
+        # Total subdirs inside project: 2 (a*) + 4 (b*) + 8 (c*) = 14
+        dir_count = 2 + 4 + 8
+        real_open = os.open
+        calls = []
+
+        def counted_open(path, flags, *args, **kwargs):
+            if not (flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT)):
+                calls.append((path, flags, kwargs.get('dir_fd')))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch('gateway.os.open', side_effect=counted_open):
+            stream, _, _ = self.g.project_snapshot(self.session['id'], str(project))
+            stream.close()
+
+        # Root open: cwd (1) + 'deep-proj' (1) = 2; then 1 per subdir + 1 per file
+        expected_opens = 2 + dir_count + file_count
+        self.assertEqual(len(calls), expected_opens)
+        # All opens after the workspace anchor use a relative dir_fd
+        self.assertTrue(all(dir_fd is not None for _, _, dir_fd in calls[1:]))
 
 
 if __name__ == '__main__': unittest.main()
