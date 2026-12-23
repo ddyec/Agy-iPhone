@@ -197,23 +197,24 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         var req = try request("sessions/\(sessionID)/files", query: ["path": path])
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (temporary, response) = try await session.download(for: req)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try validate(response)
-        return try protect(temporary, name: NativeFileRules.safeFilename(name ?? path))
+        return try await persistDownload(temporary, response: response, name: NativeFileRules.safeFilename(name ?? path))
     }
-    private func protect(_ temporary: URL, name: String) throws -> URL {
-        let saved = try NativeLocalFileStore.persist(temporary, name: name)
-        try? FileManager.default.removeItem(at: temporary)
-        return saved
+
+    private func persistDownload(_ temporary: URL, response: URLResponse, name: String) async throws -> URL {
+        do {
+            try validate(response)
+        } catch {
+            await NativeLocalFileStore.removeTemporaryAsync(at: temporary)
+            throw error
+        }
+        return try await NativeLocalFileStore.persistAndRemoveTemporary(temporary, name: name)
     }
 
     func downloadExternal(_ url: URL) async throws -> URL {
         guard NativeDownloadLinks.isExternalFile(url) else { throw AGYError.message("不支持此下载地址") }
         // No gateway authorization header is ever added to external downloads.
         let (temporary, response) = try await externalSession.download(from: url)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try validate(response)
-        return try protect(temporary, name: NativeFileRules.safeFilename(response.suggestedFilename ?? url.lastPathComponent))
+        return try await persistDownload(temporary, response: response, name: NativeFileRules.safeFilename(response.suggestedFilename ?? url.lastPathComponent))
     }
 
     func downloadPreviewData(_ path: String, sessionID: String) async throws -> Data {
