@@ -201,24 +201,36 @@ class FilesTests(unittest.TestCase):
         artifact = brain/'note.md'; artifact.write_text('ok')
         self.g.upload(sid, 'sample.txt', 'text/plain', io.BytesIO(b'hi'), 2)
         workfile = self.root/'work.txt'; workfile.write_text('hello')
-        calls = 0
+        summary_calls = 0
+        get_calls = 0
+        original_get_summary = self.g.get_summary
         original_get = self.g.get
+        def counted_get_summary(session_id):
+            nonlocal summary_calls
+            summary_calls += 1
+            return original_get_summary(session_id)
         def counted_get(session_id):
-            nonlocal calls
-            calls += 1
+            nonlocal get_calls
+            get_calls += 1
             return original_get(session_id)
+        self.g.get_summary = counted_get_summary
         self.g.get = counted_get
         try:
             for scope in ('workspace', 'uploads', 'artifacts'):
-                calls = 0
+                summary_calls = 0
+                get_calls = 0
                 self.g.list_files(sid, scope=scope)
-                self.assertEqual(calls, 1, f'list_files(scope={scope}) called get() {calls} times')
+                self.assertEqual(summary_calls, 1, f'list_files(scope={scope}) called get_summary() {summary_calls} times')
+                self.assertEqual(get_calls, 0, f'list_files(scope={scope}) unexpectedly called get() {get_calls} times')
             for target in (str(workfile), str(artifact)):
-                calls = 0
+                summary_calls = 0
+                get_calls = 0
                 stream, _, _ = self.g.open_file(sid, target)
                 with stream: pass
-                self.assertEqual(calls, 1, f'open_file({target}) called get() {calls} times')
+                self.assertEqual(summary_calls, 1, f'open_file({target}) called get_summary() {summary_calls} times')
+                self.assertEqual(get_calls, 0, f'open_file({target}) unexpectedly called get() {get_calls} times')
         finally:
+            self.g.get_summary = original_get_summary
             self.g.get = original_get
 
     def test_session_indexes_used_by_query_planner_and_idempotent(self):

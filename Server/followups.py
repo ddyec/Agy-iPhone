@@ -53,7 +53,7 @@ class Followups:
 
     def prepare(self, sid, body):
         g = self.g
-        s = g.get(sid)
+        s = g.get_summary(sid)
         prompt = body.get('text', '')
         attachments = body.get('attachments', [])
         references = body.get('references', [])
@@ -95,7 +95,7 @@ class Followups:
                 if old[0]!=sid or item['digest']!=digest: raise Failure(409, '请求编号已用于另一条消息')
                 return g.get(sid)
             if g.db.execute('SELECT 1 FROM requests WHERE id=?',(rid,)).fetchone(): raise Failure(409, '请求编号已使用')
-            if mode=='steer' and (g.review is None or g.get(sid).get('approvalMode')=='legacy'):
+            if mode=='steer' and (g.review is None or g.get_summary(sid).get('approvalMode')=='legacy'):
                 raise Failure(503, '引导需要本轮使用 Restriction 或 Turbo 策略；旧版策略可使用排队')
             if sum(v['status'] in ('pending','held','unknown','dispatching','running') for v in self.items(sid))>=20:
                 raise Failure(409, '待处理消息已达 20 条，请先处理或取消')
@@ -108,7 +108,7 @@ class Followups:
                 if old[0]!=sid or item['digest']!=digest: raise Failure(409, '请求编号已用于另一条消息')
                 return g.get(sid)
             if g.db.execute('SELECT 1 FROM requests WHERE id=?',(rid,)).fetchone(): raise Failure(409, '请求编号已使用')
-            if mode=='steer' and (g.review is None or g.get(sid).get('approvalMode')=='legacy'):
+            if mode=='steer' and (g.review is None or g.get_summary(sid).get('approvalMode')=='legacy'):
                 raise Failure(503, '引导需要本轮使用 Restriction 或 Turbo 策略；旧版策略可使用排队')
             if sum(v['status'] in ('pending','held','unknown','dispatching','running') for v in self.items(sid))>=20:
                 raise Failure(409, '待处理消息已达 20 条，请先处理或取消')
@@ -116,7 +116,7 @@ class Followups:
                         createdAt=time.time(), error='', attachmentCount=len(body.get('attachments',[]))+len(body.get('references',[])),
                         body=body, prompt=prompt, digest=digest)
             self.write(item); self.touch(sid)
-            should_dispatch = not g.get(sid)['running'] and sid not in g.active
+            should_dispatch = not g.get_summary(sid)['running'] and sid not in g.active
         if should_dispatch:
             self.dispatch_next(sid)
         return g.get(sid)
@@ -150,7 +150,7 @@ class Followups:
             raise Failure(400, '操作无效')
         if action == 'cancel':
             with g.lock:
-                g.get(sid)
+                g.get_summary(sid)
                 found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
                 if not found: raise Failure(404, '待处理消息不存在')
                 item=json.loads(found[0])
@@ -160,7 +160,7 @@ class Followups:
                 self.write(item); self.touch(sid)
                 return g.get(sid)
         with g.lock:
-            g.get(sid)
+            g.get_summary(sid)
             found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
             if not found: raise Failure(404, '待处理消息不存在')
             item=json.loads(found[0])
@@ -169,14 +169,14 @@ class Followups:
         self.prepare(sid,item_body)
         should_dispatch = False
         with g.lock:
-            g.get(sid)
+            g.get_summary(sid)
             found = g.db.execute('SELECT data FROM inbox WHERE id=? AND session=?',(rid,sid)).fetchone()
             if not found: raise Failure(404, '待处理消息不存在')
             item=json.loads(found[0])
             if item['status']!='held': raise Failure(409, '请先核对递交结果，不能自动重发')
             item['status']='pending'; item['error']=''
             self.write(item); self.touch(sid)
-            should_dispatch = not g.get(sid)['running'] and sid not in g.active
+            should_dispatch = not g.get_summary(sid)['running'] and sid not in g.active
         if should_dispatch:
             self.dispatch_next(sid)
         return g.get(sid)
@@ -215,7 +215,7 @@ class Followups:
     def dispatch_next(self, sid):
         g = self.g
         with g.lock:
-            if g.get(sid)['running'] or sid in g.active: return
+            if g.get_summary(sid)['running'] or sid in g.active: return
             items = self.items(sid)
             if any(v['status']=='dispatching' for v in items): return
             candidates = [v for v in items if v['status']=='pending']
