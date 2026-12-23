@@ -246,6 +246,13 @@ class Gateway:
             value["inbox"] = self.followups.snapshot(sid)
             return value
 
+    def session_cwd(self, sid):
+        with self.lock:
+            entry = self.active_sessions.get(sid)
+            if entry is not None:
+                return entry["session"]["cwd"]
+            return self._load_session_locked(sid)["cwd"]
+
     def sessions(self):
         with self.lock:
             result = []
@@ -1329,7 +1336,7 @@ class Gateway:
                 args += ["--settings", json.dumps(session_settings)]
             build_token, context_file = self.hybrid.begin(sid, run_token)
             env["AGY_DEVICE_CONTEXT"] = str(context_file)
-            online_devices = self.hybrid.inspect(sid)["devices"]
+            online_devices = self.hybrid.online_devices(sid)
             if online_devices:
                 helper = shlex.quote(sys.executable) + " " + shlex.quote(str(Path(__file__).with_name("device_tool.py").resolve())) + " --context " + shlex.quote(str(context_file))
                 device_note = (

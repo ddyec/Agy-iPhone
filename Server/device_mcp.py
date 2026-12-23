@@ -38,7 +38,7 @@ def _has_online_devices() -> bool:
     if not ctx:
         return False
     try:
-        res = _call_broker(ctx, "inspect", {})
+        res = _call_broker(ctx, "inspect", {"devicesOnly": True})
         return bool(isinstance(res, dict) and res.get("devices"))
     except Exception:
         return False
