@@ -595,6 +595,263 @@ class ConcurrencyAndPerformanceTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_sse_coalesces_rapid_step_updates_and_preserves_final_text(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        try:
+            self.g.submit(sid, {"text": "stream test", "requestID": str(uuid.uuid4())})
+            server = Server(("127.0.0.1", 0), self.g)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            url = f"http://127.0.0.1:{server.server_port}/v1/sessions/{sid}/events"
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.g.key})
+
+            received = []
+            initial_received = threading.Event()
+
+            def reader():
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("data: "):
+                            received.append((time.monotonic(), json.loads(line[6:])))
+                            initial_received.set()
+
+            t = threading.Thread(target=reader, daemon=True)
+            t.start()
+            self.assertTrue(initial_received.wait(2), "Did not receive initial SSE frame")
+
+            # Stream 40 rapid deltas over ~400ms (~10ms apart); should coalesce to ~150ms cadence.
+            expected_parts = []
+            for i in range(40):
+                piece = f"tok{i} "
+                expected_parts.append(piece)
+                self.g.ingest(sid, {
+                    "event": "step_update",
+                    "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": piece},
+                })
+                time.sleep(0.01)
+
+            # Finish turn
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+
+            t.join(3)
+            self.assertFalse(t.is_alive(), "SSE stream did not close on completion")
+            # Initial frame + ~2-4 coalesced frames + final frame; must be far fewer than 40 deltas.
+            self.assertGreaterEqual(len(received), 3)
+            self.assertLessEqual(len(received), 10, f"Expected coalesced frames, got {len(received)}")
+
+            # Check spacing between intermediate running frames (excluding final urgent completion frame).
+            running_times = [ts for ts, snap in received if snap.get("running")]
+            for t0, t1 in zip(running_times, running_times[1:]):
+                self.assertGreaterEqual(
+                    (t1 - t0) * 1000.0,
+                    110.0,
+                    f"Routine SSE frames emitted too close together: {(t1 - t0) * 1000.0:.1f} ms",
+                )
+
+            final_snap = received[-1][1]
+            self.assertFalse(final_snap["running"])
+            self.assertEqual(final_snap["messages"][-1]["text"], "".join(expected_parts))
+        finally:
+            self.g.run = orig_run
+            server.shutdown()
+            server.server_close()
+
+    def test_sse_urgent_updates_bypass_coalescing(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        # Use a large coalescing interval (1.0s) so urgent bypasses (< 100ms) are unambiguous.
+        self.g.sse_coalesce_interval = 1.0
+        server = None
+        try:
+            self.g.submit(sid, {"text": "urgent test", "requestID": str(uuid.uuid4())})
+            server = Server(("127.0.0.1", 0), self.g)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            url = f"http://127.0.0.1:{server.server_port}/v1/sessions/{sid}/events"
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.g.key})
+
+            received = []
+            frame_cond = threading.Condition()
+
+            def reader():
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("data: "):
+                            with frame_cond:
+                                received.append((time.perf_counter(), json.loads(line[6:])))
+                                frame_cond.notify_all()
+
+            def wait_for_count(n, timeout=2.0):
+                deadline = time.monotonic() + timeout
+                with frame_cond:
+                    while len(received) < n:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            return False
+                        frame_cond.wait(timeout=left)
+                    return True
+
+            t = threading.Thread(target=reader, daemon=True)
+            t.start()
+            self.assertTrue(wait_for_count(1), "Missing initial SSE frame")
+
+            # 1. Routine delta puts Handler.events into the 1.0s coalescing wait; approvals_changed must bypass it.
+            self.g.ingest(sid, {
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": "a"},
+            })
+            time.sleep(0.02)
+            t0 = time.perf_counter()
+            self.g.approvals_changed(sid, [{"id": "req-1", "sessionID": sid, "tool": "bash"}])
+            self.assertTrue(wait_for_count(2), "Did not receive urgent approval frame")
+            approval_ms = (received[1][0] - t0) * 1000.0
+            self.assertLess(approval_ms, 150.0, f"approvals_changed delayed by coalescing: {approval_ms:.1f} ms")
+            self.assertEqual(len(received[1][1]["approvals"]), 1)
+
+            # 2. Routine delta followed immediately by Followups.touch must bypass coalescing.
+            self.g.ingest(sid, {
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": "b"},
+            })
+            time.sleep(0.02)
+            t0 = time.perf_counter()
+            self.g.followups.touch(sid)
+            self.assertTrue(wait_for_count(3), "Did not receive urgent followups.touch frame")
+            touch_ms = (received[2][0] - t0) * 1000.0
+            self.assertLess(touch_ms, 150.0, f"Followups.touch delayed by coalescing: {touch_ms:.1f} ms")
+
+            # 3. Routine delta followed immediately by ingest result (force_flush=True) must bypass coalescing.
+            self.g.ingest(sid, {
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": "c"},
+            })
+            time.sleep(0.02)
+            t0 = time.perf_counter()
+            self.g.ingest(sid, {
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": "final answer"},
+            })
+            self.assertTrue(wait_for_count(4), "Did not receive urgent result frame")
+            result_ms = (received[3][0] - t0) * 1000.0
+            self.assertLess(result_ms, 150.0, f"result event delayed by coalescing: {result_ms:.1f} ms")
+            self.assertEqual(received[3][1]["messages"][-1]["finalText"], "final answer")
+
+            # 4. Turn completion (running=False) must bypass coalescing and close stream immediately.
+            t0 = time.perf_counter()
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+            self.assertTrue(wait_for_count(5), "Did not receive turn completion frame")
+            done_ms = (received[4][0] - t0) * 1000.0
+            self.assertLess(done_ms, 150.0, f"Turn completion delayed by coalescing: {done_ms:.1f} ms")
+            self.assertFalse(received[4][1]["running"])
+            t.join(2)
+            self.assertFalse(t.is_alive(), "SSE stream did not close promptly")
+        finally:
+            self.g.run = orig_run
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+
+    def test_sse_state_serializes_off_lock_without_blocking_concurrent_requests(self):
+        import gateway as gateway_module
+
+        s = self.g.create({})
+        sid = s["id"]
+        # Build a multi-turn session fixture so snapshot + serialization is non-trivial.
+        s["messages"] = [
+            {"id": f"m{i}", "role": "user" if i % 2 == 0 else "assistant", "text": "x" * 2048}
+            for i in range(20)
+        ]
+        self.g.save(s)
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        server = None
+        try:
+            self.g.submit(sid, {"text": "active turn", "requestID": str(uuid.uuid4())})
+            server = Server(("127.0.0.1", 0), self.g)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            entered_dumps = threading.Event()
+            release_dumps = threading.Event()
+            dumps_lock_free = []
+            real_dumps = gateway_module.json.dumps
+
+            def slow_sse_dumps(obj, *args, **kwargs):
+                if isinstance(obj, dict) and obj.get("id") == sid and "inbox" in obj:
+                    dumps_lock_free.append(not _current_thread_holds_lock(self.g.lock))
+                    entered_dumps.set()
+                    release_dumps.wait(timeout=5.0)
+                return real_dumps(obj, *args, **kwargs)
+
+            sse_result = {}
+
+            def call_sse():
+                sse_result["val"] = self.g.sse_state(sid, -1)
+
+            with mock.patch("gateway.json.dumps", side_effect=slow_sse_dumps):
+                t_sse = threading.Thread(target=call_sse, daemon=True)
+                t_sse.start()
+                self.assertTrue(entered_dumps.wait(2.0), "sse_state did not enter json.dumps")
+
+                # While sse_state is blocked inside json.dumps, concurrent HTTP requests must not block!
+                for path in ("/v1/sessions", "/v1/status"):
+                    req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + self.g.key})
+                    t0 = time.perf_counter()
+                    with urllib.request.urlopen(req, timeout=2) as resp:
+                        self.assertEqual(resp.status, 200)
+                        json.load(resp)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertLess(elapsed_ms, 200.0, f"Concurrent GET {path} blocked during sse_state: {elapsed_ms:.1f} ms")
+
+                # Mutating the active message while sse_state is serializing must also succeed
+                # and prevent the stale serialization from polluting _sse_cache.
+                self.g.ingest(sid, {
+                    "event": "step_update",
+                    "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": "mutated-during-dumps"},
+                })
+                release_dumps.set()
+                t_sse.join(2.0)
+                self.assertFalse(t_sse.is_alive())
+
+            self.assertEqual(dumps_lock_free, [True], "Gateway.lock was held during sse_state json.dumps")
+            old_rev, _, old_payload = sse_result["val"]
+            self.assertEqual(json.loads(old_payload.decode()[6:])["messages"][-1]["text"], "")
+            # Cache must not contain the stale revision after the concurrent ingest.
+            self.assertNotIn(sid, self.g._sse_cache)
+
+            new_rev, _, new_payload = self.g.sse_state(sid, old_rev)
+            self.assertGreater(new_rev, old_rev)
+            self.assertEqual(json.loads(new_payload.decode()[6:])["messages"][-1]["text"], "mutated-during-dumps")
+        finally:
+            self.g.run = orig_run
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
