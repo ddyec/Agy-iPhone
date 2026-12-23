@@ -19,6 +19,7 @@ struct NativeConversationTurn: Identifiable, Equatable {
     var executionSections: [NativeProcessSection] = []
     var toolMessages: [ChatMessage] = []
     var fileChanges: [NativeFileDiffStat] = []
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
     var surfacedToolSVGs: [String] = []
     var fingerprint: Int = 0
 
@@ -59,7 +60,11 @@ enum NativeConversationPresentation {
         let thinking = sec.filter { $0.kind == .thinking }.flatMap(\.messages)
         let exec = sec.filter { $0.kind != .thinking }
         let tools = exec.filter { $0.kind == .tools }.flatMap(\.messages)
-        let diffs = active ? [] : fileDiffStats(from: tools)
+        let diffResult = active
+            ? (stats: [NativeFileDiffStat](), counts: [String: NativeDiffCounts]())
+            : fileDiffStatsWithToolCounts(from: tools)
+        let diffs = diffResult.stats
+        let toolCounts = diffResult.counts
         let svgs: [String]
         if active || tools.isEmpty {
             svgs = []
@@ -110,6 +115,7 @@ enum NativeConversationPresentation {
             executionSections: exec,
             toolMessages: tools,
             fileChanges: diffs,
+            toolDiffCounts: toolCounts,
             surfacedToolSVGs: svgs,
             fingerprint: hasher.finalize()
         )
@@ -310,6 +316,11 @@ enum NativeConversationPresentation {
     }
 }
 
+struct NativeDiffCounts: Equatable {
+    let added: Int
+    let removed: Int
+}
+
 struct NativeDiffLine: Identifiable, Equatable {
     let id: Int
     let kind: Character // '+', '-', ' '
@@ -353,17 +364,295 @@ extension NativeConversationPresentation {
     }
 
     private static let diffSummaryRegex = try! NSRegularExpression(pattern: #"\(\+(\d+)/-(\d+)\s+lines?\)"#)
+    private static let writeContentKeys = ["Content", "CodeContent", "content", "text"]
+    private static let editArrayKeys = ["Edits", "ReplacementChunks", "chunks"]
+    private static let editTargetKeys = ["Target", "TargetContent", "old_string", "old_text", "oldText", "search"]
+    private static let editReplacementKeys = ["Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace"]
+
+    private static func toolCallInfo(_ message: ChatMessage) -> (name: String, parameters: WireValue) {
+        if let call = message.content.first(where: { $0["type"].string == "toolCall" }) {
+            let name = (call["name"].string.isEmpty ? call["toolName"].string : call["name"].string).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (name, call["arguments"])
+        }
+        return (message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines), message.value["details"])
+    }
+
+    private struct ForwardLineCursor {
+        let utf8: String.UTF8View
+        var start: String.UTF8View.Index
+        var hasNext: Bool
+
+        init(_ utf8: String.UTF8View) {
+            self.utf8 = utf8
+            self.start = utf8.startIndex
+            self.hasNext = utf8.startIndex < utf8.endIndex
+        }
+
+        mutating func nextLine() -> Range<String.UTF8View.Index>? {
+            guard hasNext else { return nil }
+            let lineStart = start
+            var i = lineStart
+            while i < utf8.endIndex {
+                let byte = utf8[i]
+                if byte == 0x0D { // \r
+                    let afterCR = utf8.index(after: i)
+                    if afterCR < utf8.endIndex && utf8[afterCR] == 0x0A {
+                        start = utf8.index(after: afterCR)
+                    } else {
+                        start = afterCR
+                    }
+                    hasNext = true
+                    return lineStart..<i
+                } else if byte == 0x0A { // \n
+                    start = utf8.index(after: i)
+                    hasNext = true
+                    return lineStart..<i
+                }
+                i = utf8.index(after: i)
+            }
+            start = utf8.endIndex
+            hasNext = false
+            return lineStart..<utf8.endIndex
+        }
+    }
+
+    private struct BackwardLineCursor {
+        let utf8: String.UTF8View
+        let limit: String.UTF8View.Index
+        var end: String.UTF8View.Index
+        var hasPrev: Bool
+
+        init(_ utf8: String.UTF8View, limit: String.UTF8View.Index) {
+            self.utf8 = utf8
+            self.limit = limit
+            self.end = utf8.endIndex
+            self.hasPrev = true
+        }
+
+        mutating func prevLine() -> Range<String.UTF8View.Index>? {
+            guard hasPrev else { return nil }
+            let lineEnd = end
+            var i = lineEnd
+            while i > limit {
+                let prev = utf8.index(before: i)
+                let byte = utf8[prev]
+                if byte == 0x0A { // \n or \r\n
+                    if prev > limit {
+                        let beforeLF = utf8.index(before: prev)
+                        if utf8[beforeLF] == 0x0D {
+                            end = beforeLF
+                            hasPrev = true
+                            return i..<lineEnd
+                        }
+                    }
+                    end = prev
+                    hasPrev = true
+                    return i..<lineEnd
+                } else if byte == 0x0D { // \r
+                    end = prev
+                    hasPrev = true
+                    return i..<lineEnd
+                }
+                i = prev
+            }
+            end = limit
+            hasPrev = false
+            return limit..<lineEnd
+        }
+    }
+
+    private static func countLines(in utf8: String.UTF8View, from start: String.UTF8View.Index, to end: String.UTF8View.Index) -> Int {
+        var count = 1
+        var i = start
+        while i < end {
+            let byte = utf8[i]
+            if byte == 0x0D { // \r
+                count += 1
+                let next = utf8.index(after: i)
+                if next < end && utf8[next] == 0x0A {
+                    i = utf8.index(after: next)
+                    continue
+                }
+            } else if byte == 0x0A { // \n
+                count += 1
+            }
+            i = utf8.index(after: i)
+        }
+        return count
+    }
+
+    private static func countLines(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let utf8 = text.utf8
+        return countLines(in: utf8, from: utf8.startIndex, to: utf8.endIndex)
+    }
+
+    private static func linesEqual(
+        _ a: String,
+        _ aRange: Range<String.UTF8View.Index>,
+        _ b: String,
+        _ bRange: Range<String.UTF8View.Index>
+    ) -> Bool {
+        a.utf8[aRange].elementsEqual(b.utf8[bRange]) || a[aRange] == b[bRange]
+    }
+
+    private static func diffBlockCounts(_ oldText: String?, _ newText: String?) -> (added: Int, removed: Int) {
+        let oldStr = oldText ?? ""
+        let newStr = newText ?? ""
+        if oldStr.isEmpty {
+            return (countLines(newStr), 0)
+        }
+        if newStr.isEmpty {
+            return (0, countLines(oldStr))
+        }
+
+        let oldUTF8 = oldStr.utf8
+        let newUTF8 = newStr.utf8
+        var oldFwd = ForwardLineCursor(oldUTF8)
+        var newFwd = ForwardLineCursor(newUTF8)
+
+        var oldRemStart = oldFwd.start
+        var oldHasRem = oldFwd.hasNext
+        var newRemStart = newFwd.start
+        var newHasRem = newFwd.hasNext
+
+        while oldFwd.hasNext && newFwd.hasNext {
+            guard let oldLine = oldFwd.nextLine(), let newLine = newFwd.nextLine() else { break }
+            if linesEqual(oldStr, oldLine, newStr, newLine) {
+                oldRemStart = oldFwd.start
+                oldHasRem = oldFwd.hasNext
+                newRemStart = newFwd.start
+                newHasRem = newFwd.hasNext
+            } else {
+                break
+            }
+        }
+
+        if !oldHasRem && !newHasRem {
+            return (0, 0)
+        }
+        if !oldHasRem {
+            return (countLines(in: newUTF8, from: newRemStart, to: newUTF8.endIndex), 0)
+        }
+        if !newHasRem {
+            return (0, countLines(in: oldUTF8, from: oldRemStart, to: oldUTF8.endIndex))
+        }
+
+        var oldBwd = BackwardLineCursor(oldUTF8, limit: oldRemStart)
+        var newBwd = BackwardLineCursor(newUTF8, limit: newRemStart)
+
+        var oldRemEnd = oldBwd.end
+        var oldHasRemAfterSuffix = oldBwd.hasPrev
+        var newRemEnd = newBwd.end
+        var newHasRemAfterSuffix = newBwd.hasPrev
+
+        while oldBwd.hasPrev && newBwd.hasPrev {
+            guard let oldLine = oldBwd.prevLine(), let newLine = newBwd.prevLine() else { break }
+            if linesEqual(oldStr, oldLine, newStr, newLine) {
+                oldRemEnd = oldBwd.end
+                oldHasRemAfterSuffix = oldBwd.hasPrev
+                newRemEnd = newBwd.end
+                newHasRemAfterSuffix = newBwd.hasPrev
+            } else {
+                break
+            }
+        }
+
+        let removed = oldHasRemAfterSuffix ? countLines(in: oldUTF8, from: oldRemStart, to: oldRemEnd) : 0
+        let added = newHasRemAfterSuffix ? countLines(in: newUTF8, from: newRemStart, to: newRemEnd) : 0
+        return (added, removed)
+    }
+
+    private static func diffSummaryCounts(in output: String) -> (added: Int, removed: Int) {
+        var added = 0
+        var removed = 0
+        let ns = output as NSString
+        let matches = diffSummaryRegex.matches(in: output, range: NSRange(location: 0, length: ns.length))
+        for m in matches where m.numberOfRanges >= 3 {
+            if let a = Int(ns.substring(with: m.range(at: 1))) { added += a }
+            if let r = Int(ns.substring(with: m.range(at: 2))) { removed += r }
+        }
+        return (added, removed)
+    }
+
+    static func computeToolDiffCounts(_ message: ChatMessage) -> NativeDiffCounts {
+        let (name, parameters) = toolCallInfo(message)
+        let isEdit = editToolNames.contains(name)
+        let isWrite = writeToolNames.contains(name)
+        guard isEdit || isWrite else { return NativeDiffCounts(added: 0, removed: 0) }
+
+        var added = 0
+        var removed = 0
+
+        if case .object = parameters {
+            if isWrite {
+                if let content = stringCI(parameters, keys: writeContentKeys), !content.isEmpty {
+                    added += countLines(content)
+                }
+            } else {
+                if let editsVal = valueCI(parameters, keys: editArrayKeys), case .array(let edits) = editsVal {
+                    for item in edits {
+                        let t = stringCI(item, keys: editTargetKeys)
+                        let r = stringCI(item, keys: editReplacementKeys)
+                        if t != nil || r != nil {
+                            let block = diffBlockCounts(t, r)
+                            added += block.added
+                            removed += block.removed
+                        }
+                    }
+                } else {
+                    let t = stringCI(parameters, keys: editTargetKeys)
+                    let r = stringCI(parameters, keys: editReplacementKeys)
+                    if t != nil || r != nil {
+                        let block = diffBlockCounts(t, r)
+                        added += block.added
+                        removed += block.removed
+                    }
+                }
+            }
+        }
+
+        let output = message.value["toolOutput"].string
+        if added == 0 && removed == 0 && !output.isEmpty && output.contains("(+") {
+            let summary = diffSummaryCounts(in: output)
+            added += summary.added
+            removed += summary.removed
+        }
+
+        if added == 0 && removed == 0 && !output.isEmpty {
+            let utf8 = output.utf8
+            var lineStart = utf8.startIndex
+            while true {
+                var lineEnd = lineStart
+                while lineEnd < utf8.endIndex && utf8[lineEnd] != 0x0A {
+                    lineEnd = utf8.index(after: lineEnd)
+                }
+                if lineStart < lineEnd {
+                    let b0 = utf8[lineStart]
+                    if b0 == 0x2B || b0 == 0x2D { // '+' or '-'
+                        let i1 = utf8.index(after: lineStart)
+                        let isTriple: Bool
+                        if i1 < lineEnd && utf8[i1] == b0 {
+                            let i2 = utf8.index(after: i1)
+                            isTriple = i2 < lineEnd && utf8[i2] == b0
+                        } else {
+                            isTriple = false
+                        }
+                        if !isTriple {
+                            if b0 == 0x2B { added += 1 } else { removed += 1 }
+                        }
+                    }
+                }
+                if lineEnd == utf8.endIndex { break }
+                lineStart = utf8.index(after: lineEnd)
+            }
+        }
+
+        return NativeDiffCounts(added: added, removed: removed)
+    }
 
     static func computeToolDiff(_ message: ChatMessage) -> (added: Int, removed: Int, lines: [NativeDiffLine]) {
-        let name: String
-        let parameters: WireValue
-        if let call = message.content.first(where: { $0["type"].string == "toolCall" }) {
-            name = (call["name"].string.isEmpty ? call["toolName"].string : call["name"].string).trimmingCharacters(in: .whitespacesAndNewlines)
-            parameters = call["arguments"]
-        } else {
-            name = message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines)
-            parameters = message.value["details"]
-        }
+        let (name, parameters) = toolCallInfo(message)
 
         let isEdit = editToolNames.contains(name)
         let isWrite = writeToolNames.contains(name)
@@ -417,7 +706,7 @@ extension NativeConversationPresentation {
 
         if case .object = parameters {
             if isWrite {
-                if let content = stringCI(parameters, keys: ["Content", "CodeContent", "content", "text"]), !content.isEmpty {
+                if let content = stringCI(parameters, keys: writeContentKeys), !content.isEmpty {
                     let lines = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
                     added += lines.count
                     for line in lines.prefix(120) {
@@ -425,15 +714,15 @@ extension NativeConversationPresentation {
                     }
                 }
             } else {
-                if let editsVal = valueCI(parameters, keys: ["Edits", "ReplacementChunks", "chunks"]), case .array(let edits) = editsVal {
+                if let editsVal = valueCI(parameters, keys: editArrayKeys), case .array(let edits) = editsVal {
                     for item in edits {
-                        let t = stringCI(item, keys: ["Target", "TargetContent", "old_string", "old_text", "oldText", "search"])
-                        let r = stringCI(item, keys: ["Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace"])
+                        let t = stringCI(item, keys: editTargetKeys)
+                        let r = stringCI(item, keys: editReplacementKeys)
                         if t != nil || r != nil { addBlock(t, r) }
                     }
                 } else {
-                    let t = stringCI(parameters, keys: ["Target", "TargetContent", "old_string", "old_text", "oldText", "search"])
-                    let r = stringCI(parameters, keys: ["Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace"])
+                    let t = stringCI(parameters, keys: editTargetKeys)
+                    let r = stringCI(parameters, keys: editReplacementKeys)
                     if t != nil || r != nil { addBlock(t, r) }
                 }
             }
@@ -441,12 +730,9 @@ extension NativeConversationPresentation {
 
         let output = message.value["toolOutput"].string
         if added == 0 && removed == 0 && !output.isEmpty && output.contains("(+") {
-            let ns = output as NSString
-            let matches = diffSummaryRegex.matches(in: output, range: NSRange(location: 0, length: ns.length))
-            for m in matches where m.numberOfRanges >= 3 {
-                if let a = Int(ns.substring(with: m.range(at: 1))) { added += a }
-                if let r = Int(ns.substring(with: m.range(at: 2))) { removed += r }
-            }
+            let summary = diffSummaryCounts(in: output)
+            added += summary.added
+            removed += summary.removed
         }
 
         if added == 0 && removed == 0 && !output.isEmpty {
@@ -465,8 +751,13 @@ extension NativeConversationPresentation {
     }
 
     static func fileDiffStats(from messages: [ChatMessage]) -> [NativeFileDiffStat] {
+        fileDiffStatsWithToolCounts(from: messages).stats
+    }
+
+    private static func fileDiffStatsWithToolCounts(from messages: [ChatMessage]) -> (stats: [NativeFileDiffStat], counts: [String: NativeDiffCounts]) {
         var order: [String] = []
         var grouped: [String: (added: Int, removed: Int, lines: [NativeDiffLine])] = [:]
+        var toolCounts: [String: NativeDiffCounts] = [:]
 
         for message in messages {
             let name = message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -476,6 +767,7 @@ extension NativeConversationPresentation {
             guard !normalized.isEmpty else { continue }
 
             let diff = computeToolDiff(message)
+            toolCounts[message.id] = NativeDiffCounts(added: diff.added, removed: diff.removed)
             if grouped[normalized] == nil {
                 order.append(normalized)
                 grouped[normalized] = (0, 0, [])
@@ -492,7 +784,7 @@ extension NativeConversationPresentation {
             grouped[normalized] = entry
         }
 
-        return order.compactMap { path in
+        let stats: [NativeFileDiffStat] = order.compactMap { path in
             guard let entry = grouped[path] else { return nil }
             let (fileName, directory) = splitTwoTonePath(path)
             return NativeFileDiffStat(
@@ -504,6 +796,7 @@ extension NativeConversationPresentation {
                 lines: entry.lines
             )
         }
+        return (stats, toolCounts)
     }
 
     private static func splitTwoTonePath(_ normalizedPath: String) -> (fileName: String, directory: String) {
