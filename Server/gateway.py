@@ -43,6 +43,7 @@ class Gateway:
     max_attachments = MAX_ATTACHMENTS
     max_total = MAX_TOTAL
     CHECKPOINT_INTERVAL = 1.0
+    SSE_COALESCE_INTERVAL = 0.15
     VALID_MODES = ("", "default", "plan", "accept-edits", "auto")
     VALID_APPROVALS = ("review", "turbo", "proceed-in-sandbox", "strict", "legacy")
     PERMISSION_SETTINGS = {
@@ -72,7 +73,9 @@ class Gateway:
         self.active = set()
         self.active_sessions = {}
         self._sse_cache = {}
+        self._sse_cache_gen = {}
         self.checkpoint_interval = self.CHECKPOINT_INTERVAL
+        self.sse_coalesce_interval = self.SSE_COALESCE_INTERVAL
         self.stopping = set()
         self.db = sqlite3.connect(self.directory / "gateway.sqlite", check_same_thread=False)
         os.chmod(self.directory / "gateway.sqlite", 0o600)
@@ -111,6 +114,8 @@ class Gateway:
         self.turn_context = {}
         self._session_meta = {}
         self._session_revisions = {}
+        self._session_running = {}
+        self._urgent_revisions = {}
         self._title_cache_lock = threading.Lock()
         self._meta_cache_sig = None
         self._meta_titles = {}
@@ -163,6 +168,7 @@ class Gateway:
     def invalidate_sse_cache(self, sid):
         with self.lock:
             self._sse_cache.pop(sid, None)
+            self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
 
     def _persist_locked(self, session):
         payload = {k: v for k, v in session.items() if k != "inbox"} if "inbox" in session else session
@@ -192,7 +198,10 @@ class Gateway:
         session["revision"] = session.get("revision", 0) + 1
         self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
         self._session_revisions[sid] = session["revision"]
+        self._session_running[sid] = bool(session.get("running"))
+        self._urgent_revisions[sid] = session["revision"]
         self._sse_cache.pop(sid, None)
+        self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
         self._persist_locked(session)
         entry = self.active_sessions.get(sid)
         if entry is not None:
@@ -211,7 +220,11 @@ class Gateway:
         session["revision"] = session.get("revision", 0) + 1
         self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
         self._session_revisions[sid] = session["revision"]
+        self._session_running[sid] = bool(session.get("running"))
+        if force_flush:
+            self._urgent_revisions[sid] = session["revision"]
         self._sse_cache.pop(sid, None)
+        self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
         if not is_active:
             self._persist_locked(session)
             self.revision_cond.notify_all()
@@ -242,6 +255,7 @@ class Gateway:
             s, is_active = self._get_live_session_locked(sid)
             self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = s.get("revision", 0)
+            self._session_running[sid] = bool(s.get("running"))
             value = copy.deepcopy(s) if is_active else s
             value["inbox"] = self.followups.snapshot(sid)
             return value
@@ -1155,6 +1169,7 @@ class Gateway:
             s, is_active = self._get_live_session_locked(sid)
             self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = s.get("revision", 0)
+            self._session_running[sid] = bool(s.get("running"))
             if not s.get("running"):
                 value = copy.deepcopy(s) if is_active else s
                 value["inbox"] = self.followups.snapshot(sid)
@@ -1177,12 +1192,29 @@ class Gateway:
             value["inbox"] = self.followups.snapshot(sid)
             return value
 
+    def _sse_snapshot_locked(self, s, sid, is_active):
+        if not is_active:
+            snapshot = dict(s)
+            snapshot["inbox"] = self.followups.snapshot(sid)
+            return snapshot
+        snapshot = dict(s)
+        messages = s.get("messages")
+        if messages:
+            snapshot["messages"] = messages[:-1] + [copy.deepcopy(messages[-1])]
+        else:
+            snapshot["messages"] = []
+        if "approvals" in snapshot:
+            snapshot["approvals"] = copy.deepcopy(snapshot["approvals"])
+        snapshot["inbox"] = copy.deepcopy(self.followups.snapshot(sid))
+        return snapshot
+
     def sse_state(self, sid, last_revision=-1):
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
             self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = s.get("revision", 0)
             running = bool(s.get("running"))
+            self._session_running[sid] = running
             cid = s.get("conversationID") or ""
             custom_name = bool(s.get("customName"))
             current_name = s.get("name") or ""
@@ -1200,16 +1232,23 @@ class Gateway:
             rev = s.get("revision", 0)
             running = bool(s.get("running"))
             self._session_revisions[sid] = rev
+            self._session_running[sid] = running
             if rev == last_revision:
                 return rev, running, None
             cached = self._sse_cache.get(sid)
             if cached is not None and cached[0] == rev:
                 return rev, running, cached[1]
-            snapshot = dict(s)
-            snapshot["inbox"] = self.followups.snapshot(sid)
-            payload = ("data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n").encode()
-            self._sse_cache[sid] = (rev, payload)
-            return rev, running, payload
+            cache_gen = self._sse_cache_gen.get(sid, 0)
+            snapshot = self._sse_snapshot_locked(s, sid, is_active)
+        payload = ("data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n").encode()
+        with self.lock:
+            if self._session_revisions.get(sid) == rev and self._sse_cache_gen.get(sid, 0) == cache_gen:
+                cached = self._sse_cache.get(sid)
+                if cached is not None and cached[0] == rev:
+                    payload = cached[1]
+                else:
+                    self._sse_cache[sid] = (rev, payload)
+        return rev, running, payload
 
     def ingest(self, sid, event):
         kind = event.get("event")
@@ -1691,9 +1730,12 @@ class Gateway:
             self.db.commit()
             self.followups.invalidate(sid)
             self._sse_cache.pop(sid, None)
+            self._sse_cache_gen.pop(sid, None)
             self.active_sessions.pop(sid, None)
             self._session_meta.pop(sid, None)
             self._session_revisions.pop(sid, None)
+            self._session_running.pop(sid, None)
+            self._urgent_revisions.pop(sid, None)
             self.revision_cond.notify_all()
         with self._transcript_lock:
             self.transcript_state.pop(sid, None)
@@ -1883,17 +1925,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
+        last_emit = None
+        while True:
             if payload is not None:
                 self.wfile.write(payload)
                 self.wfile.flush()
                 previous = rev
+                last_emit = time.monotonic()
             if not running:
                 break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 break
-            wait_until = min(deadline, time.monotonic() + 1.0)
+            wait_until = min(deadline, now + 1.0)
             with gateway.revision_cond:
                 while True:
                     current_rev = gateway._session_revisions.get(sid)
@@ -1903,6 +1947,22 @@ class Handler(BaseHTTPRequestHandler):
                     if left <= 0:
                         break
                     gateway.revision_cond.wait(timeout=left)
+                current_rev = gateway._session_revisions.get(sid)
+                if current_rev is not None and current_rev != previous and last_emit is not None:
+                    coalesce = max(0.0, float(getattr(gateway, "sse_coalesce_interval", 0.0)))
+                    target = min(deadline, last_emit + coalesce)
+                    while True:
+                        current_rev = gateway._session_revisions.get(sid)
+                        if current_rev is None:
+                            break
+                        urgent_rev = gateway._urgent_revisions.get(sid, -1)
+                        is_running = gateway._session_running.get(sid, False)
+                        if urgent_rev > previous or not is_running:
+                            break
+                        left = target - time.monotonic()
+                        if left <= 0:
+                            break
+                        gateway.revision_cond.wait(timeout=left)
                 new_rev = gateway._session_revisions.get(sid)
             if new_rev is None:
                 break
