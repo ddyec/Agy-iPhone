@@ -1,7 +1,7 @@
 """Session-scoped AI build dispatch. Pull-only devices; never retry an admitted build."""
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import secrets
 import socketserver
 import tempfile
@@ -10,6 +10,16 @@ import time
 import uuid
 
 class HybridError(ValueError): pass
+
+def _is_safe_relative_path(path):
+    if not isinstance(path, str) or not path or path.startswith(('/', '~')) or '\\' in path or '\0' in path or ':' in path:
+        return False
+    if '..' in Path(path).parts:
+        return False
+    win_path = PureWindowsPath(path)
+    if win_path.is_absolute() or win_path.drive or win_path.root or '..' in win_path.parts:
+        return False
+    return True
 
 class HybridBroker:
     def __init__(self, gateway, timeout=1200, lease=90):
@@ -94,7 +104,7 @@ class HybridBroker:
         if not isinstance(command,str) or not command.strip() or len(command.encode())>16000:raise HybridError('Invalid build command')
         if not isinstance(artifacts,list) or len(artifacts)>7:raise HybridError('At most 7 artifact paths')
         for p in [subdir]+artifacts:
-            if not isinstance(p,str) or not p or p.startswith(('/', '~')) or '\\' in p or '..' in Path(p).parts or '\0' in p:raise HybridError('Paths must be project-relative without parent traversal')
+            if not _is_safe_relative_path(p):raise HybridError('Paths must be project-relative without parent traversal')
         devices=self.inspect(sid)['devices']
         if not devices:raise HybridError('No online Mac or Windows PC for this conversation. Open the client app and enable AI builds; do not substitute a server build for a native target.')
         device=devices[0]['deviceID']

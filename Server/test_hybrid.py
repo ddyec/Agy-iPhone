@@ -111,9 +111,23 @@ class HybridTests(unittest.TestCase):
             self.b.register(other, {'deviceID': str(uuid.uuid4()), 'platform': 'windows', 'architecture': 'x86_64', 'tools': ['bad-tool']})
 
     def test_paths_lease_and_attachment_ownership(self):
-        for path in ['../secret', '/etc/passwd', '~/.ssh', 'a/../../secret', 'a\\b']:
-            with self.assertRaises(HybridError):
-                self.b.tool(self.token, 'build', {'command': 'true', 'artifacts': [path]})
+        bad_paths = [
+            '../secret',
+            '/etc/passwd',
+            '~/.ssh',
+            'a/../../secret',
+            'a\\b',
+            'C:/temp',
+            'C:/Users/victim/canary.dat',
+            'c:/windows/win.ini',
+            'C:drive-relative.dat',
+            'file.txt:stream',
+        ]
+        for path in bad_paths:
+            with self.assertRaisesRegex(HybridError, 'Paths must be project-relative without parent traversal'):
+                self.b.tool(self.token, 'build', {'command': 'true', 'subdirectory': path, 'artifacts': []})
+            with self.assertRaisesRegex(HybridError, 'Paths must be project-relative without parent traversal'):
+                self.b.tool(self.token, 'build', {'command': 'true', 'subdirectory': '.', 'artifacts': [path]})
         t, result = self.start_build()
         d = self.b.poll(self.device)
         with self.assertRaises(HybridError):
