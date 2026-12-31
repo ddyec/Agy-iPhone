@@ -58,18 +58,63 @@ private enum NativeFullScreenMedia: Identifiable {
     @State private var resolvedSVG: String?
     @State private var loading = false
     @State private var failed = false
+    @State private var consentedKey: String? = nil
     @State private var presentedMedia: NativeFullScreenMedia?
+
+    private var gatewayHost: String {
+        api?.credentials.url.host ?? NativeDownloadLinks.host
+    }
+
+    private var gatewayDownloadPath: String? {
+        guard let url else { return nil }
+        return NativeFileRules.downloadPath(url, host: gatewayHost, cwd: cwd)
+    }
+
+    private var isGatewayURL: Bool {
+        gatewayDownloadPath != nil
+    }
+
+    private var hasInlineContent: Bool {
+        svgMarkup != nil || data != nil || base64Data != nil
+    }
+
+    private var requiresExternalConsent: Bool {
+        NativeMediaPreviewLoadPolicy.requiresUserConsent(
+            hasURL: url != nil,
+            isGatewayURL: isGatewayURL,
+            hasInlineContent: hasInlineContent
+        )
+    }
+
+    private var hasExternalConsent: Bool {
+        consentedKey == key
+    }
+
+    private var loadTaskID: String {
+        "\(key)|\(hasExternalConsent)"
+    }
 
     private var key: String {
         if let svgMarkup { return "svg:\(svgMarkup.utf8.count):\(svgMarkup.hashValue)" }
         if let url {
-            if let api, let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: cwd) {
+            if let path = gatewayDownloadPath {
                 return NativeMediaPreviewCache.gatewayKey(sessionID: sessionID, path: path)
             }
             return NativeMediaPreviewCache.externalKey(url)
         }
         if let base64Data { return "b64:\(base64Data.utf8.count):\(base64Data.prefix(32))" }
         return "data:\(data?.count ?? 0):\(data?.hashValue ?? 0)"
+    }
+
+    private func externalPlaceholderSubtitle(for url: URL) -> String {
+        let host = url.host ?? ""
+        let filename = url.lastPathComponent
+        if !host.isEmpty && !filename.isEmpty && filename != "/" {
+            return "\(host) · \(filename)"
+        }
+        if !host.isEmpty { return host }
+        if !filename.isEmpty && filename != "/" { return filename }
+        return url.absoluteString
     }
 
     var body: some View {
@@ -147,6 +192,41 @@ private enum NativeFullScreenMedia: Identifiable {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
+            } else if requiresExternalConsent && !hasExternalConsent, let url {
+                Button {
+                    consentedKey = key
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.badge.arrow.down")
+                            .font(.title3)
+                            .foregroundStyle(NativeTheme.accent)
+                            .frame(width: 32, height: 32)
+                            .background(NativeTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("加载外部图片")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(externalPlaceholderSubtitle(for: url))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 6)
+                        Image(systemName: "arrow.down.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NativeTheme.accent)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(NativeTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(NativeTheme.border, lineWidth: 0.5)
+                    )
+                }
+                .buttonStyle(AGYCardPressStyle())
+                .accessibilityLabel("加载外部图片 " + externalPlaceholderSubtitle(for: url))
             }
 
             if let url {
@@ -162,7 +242,7 @@ private enum NativeFullScreenMedia: Identifiable {
                 .buttonStyle(.plain)
             }
         }
-        .task(id: key) { await load() }
+        .task(id: loadTaskID) { await load() }
         .fullScreenCover(item: $presentedMedia) { media in
             switch media {
             case .image(_, let img):
@@ -174,6 +254,18 @@ private enum NativeFullScreenMedia: Identifiable {
     }
 
     private func load() async {
+        guard NativeMediaPreviewLoadPolicy.shouldAutoLoad(
+            hasURL: url != nil,
+            isGatewayURL: isGatewayURL,
+            hasInlineContent: hasInlineContent,
+            userConsented: hasExternalConsent
+        ) else {
+            image = nil
+            resolvedSVG = nil
+            failed = false
+            return
+        }
+
         let cacheKey = key
         if let cached = NativeMediaImageCache.shared.get(cacheKey) {
             image = cached
@@ -228,11 +320,16 @@ private enum NativeFullScreenMedia: Identifiable {
             guard let bytes, bytes.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
 
             var decoded = await decodePreview(bytes)
-            if decoded.image == nil, decoded.svg == nil, loadedFromDiskCache, let diskCacheKey, let diskFetcher {
+            if decoded.image == nil, decoded.svg == nil, loadedFromDiskCache, let diskCacheKey {
                 await NativeMediaPreviewCache.shared.remove(forKey: diskCacheKey)
-                let refreshed = try await NativeMediaPreviewCache.shared.load(forKey: diskCacheKey, fetch: diskFetcher)
-                guard refreshed.data.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
-                decoded = await decodePreview(refreshed.data)
+                if NativeMediaPreviewLoadPolicy.shouldRetryDecodeFailure(
+                    isGatewayURL: isGatewayURL,
+                    loadedFromDiskCache: loadedFromDiskCache
+                ), let diskFetcher {
+                    let refreshed = try await NativeMediaPreviewCache.shared.load(forKey: diskCacheKey, fetch: diskFetcher)
+                    guard refreshed.data.count <= 25 * 1024 * 1024 else { throw AttachmentImportError.unreadable }
+                    decoded = await decodePreview(refreshed.data)
+                }
             }
 
             try Task.checkCancellation()

@@ -25,8 +25,9 @@ private enum AGYRelativeTime {
     private(set) lazy var openURLAction: OpenURLAction = OpenURLAction { [weak self] url in
         MainActor.assumeIsolated {
             guard let self, let store = self.store, let api = store.api else { return .systemAction }
-            let path = NativeFileRules.downloadPath(url, host: api.credentials.url.host ?? "", cwd: store.cwd)
-            guard path != nil || NativeDownloadLinks.isExternalFile(url) else { return .systemAction }
+            let gatewayHost = api.credentials.url.host ?? NativeDownloadLinks.host
+            let path = NativeFileRules.downloadPath(url, host: gatewayHost, cwd: store.cwd)
+            guard path != nil || NativeDownloadLinks.isExternalFile(url, gatewayHost: gatewayHost) else { return .systemAction }
             guard !self.downloading else { return .handled }
             let sid = store.selected?.id ?? ""
             self.downloading = true
