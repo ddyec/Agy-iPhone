@@ -238,5 +238,152 @@ class FilesTests(unittest.TestCase):
         finally:
             reopened.db.close()
 
+    def test_private_dirs_excluded_from_workspace_files_sessions_and_references(self):
+        profile = self.root/'state'/'profile-home'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile/'profile.json').write_text('{"token":"secret"}')
+        nested_sub = profile/'nested'
+        nested_sub.mkdir()
+        extra_parent = self.root/'extra-parent'
+        extra_parent.mkdir()
+        separate_profile = extra_parent/'separate-profile'
+        separate_profile.mkdir()
+        (separate_profile/'creds.json').write_text('{"secret":true}')
+        workfile = self.root/'work.txt'
+        workfile.write_text('hello')
+
+        self.g.profile_home = profile
+        sid = self.session['id']
+        cid = str(uuid.uuid4())
+        s = self.g.get(sid); s['conversationID'] = cid; self.g.save(s)
+        brain = profile/'.gemini/antigravity-cli/brain'/cid; brain.mkdir(parents=True)
+        artifact = brain/'report.md'; artifact.write_text('artifact-body')
+
+        # Workspace listings omit self.directory and self.profile_home.
+        root_names = [e['name'] for e in self.g.list_files(cwd=str(self.root))['entries']]
+        session_names = [e['name'] for e in self.g.list_files(sid, scope='workspace')['entries']]
+        self.assertNotIn('state', root_names)
+        self.assertNotIn('state', session_names)
+        self.assertIn('work.txt', session_names)
+
+        # Direct traversal into private dirs returns 403.
+        for bad_path in ('state', 'state/profile-home', 'state/profile-home/nested'):
+            with self.subTest(list_path=bad_path), self.assertRaises(Failure) as err:
+                self.g.list_files(sid, scope='workspace', path=bad_path)
+            self.assertEqual(err.exception.status, 403)
+        for bad_cwd in (self.root/'state', profile, nested_sub):
+            with self.subTest(cwd=str(bad_cwd)), self.assertRaises(Failure) as err:
+                self.g.list_files(cwd=str(bad_cwd))
+            self.assertEqual(err.exception.status, 403)
+
+        # Direct file opens inside private dirs return 403.
+        for bad_file in ('state/gateway.sqlite', 'state/profile-home/profile.json', str(profile/'profile.json')):
+            with self.subTest(open_file=bad_file), self.assertRaises(Failure) as err:
+                self.g.open_file(sid, bad_file)
+            self.assertEqual(err.exception.status, 403)
+
+        # Symlinked root alias still rejects private files with 403 while permitting normal files.
+        with tempfile.TemporaryDirectory() as alias_tmp:
+            alias_root = Path(alias_tmp)/'root-alias'
+            alias_root.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaises(Failure) as err:
+                self.g.open_file(sid, str(alias_root/'state/gateway.sqlite'))
+            self.assertEqual(err.exception.status, 403)
+            stream, _, _ = self.g.open_file(sid, str(alias_root/'work.txt'))
+            with stream:
+                self.assertEqual(stream.read(), b'hello')
+
+        # Session create and configure reject private dirs for cwd and additionalDirs.
+        empty_session = self.g.create({})
+        for target in (self.root/'state', profile, nested_sub):
+            with self.subTest(create_cwd=str(target)), self.assertRaises(Failure) as err:
+                self.g.create({'cwd': str(target)})
+            self.assertEqual(err.exception.status, 403)
+            with self.subTest(create_add_dir=str(target)), self.assertRaises(Failure) as err:
+                self.g.create({'additionalDirs': [str(target)]})
+            self.assertEqual(err.exception.status, 403)
+            with self.subTest(patch_cwd=str(target)), self.assertRaises(Failure) as err:
+                self.g.configure(empty_session['id'], {'cwd': str(target)})
+            self.assertEqual(err.exception.status, 403)
+            with self.subTest(patch_add_dir=str(target)), self.assertRaises(Failure) as err:
+                self.g.configure(empty_session['id'], {'additionalDirs': [str(target)]})
+            self.assertEqual(err.exception.status, 403)
+
+        # Message references into private dirs return 403 and do not admit messages.
+        for ref in ('state', 'state/gateway.sqlite', 'state/profile-home/profile.json'):
+            with self.subTest(reference=ref), self.assertRaises(Failure) as err:
+                self.g.submit(sid, {'text': 'inspect', 'requestID': str(uuid.uuid4()), 'references': [ref]})
+            self.assertEqual(err.exception.status, 403)
+        self.assertEqual(self.g.get(sid)['messages'], [])
+
+        # Separate profile_home nested under an additionalDir is also excluded.
+        self.g.profile_home = separate_profile
+        self.g.configure(empty_session['id'], {'additionalDirs': [str(extra_parent)]})
+        self.assertNotIn('separate-profile', [e['name'] for e in self.g.list_files(cwd=str(extra_parent))['entries']])
+        with self.assertRaises(Failure) as err:
+            self.g.open_file(empty_session['id'], str(separate_profile/'creds.json'))
+        self.assertEqual(err.exception.status, 403)
+
+        # Artifacts scope remains accessible for the session's own brain directory.
+        self.g.profile_home = profile
+        artifacts = self.g.list_files(sid, 'artifacts')['entries']
+        self.assertEqual([e['path'] for e in artifacts], [str(artifact)])
+        stream, _, _ = self.g.open_file(sid, str(artifact))
+        with stream:
+            self.assertEqual(stream.read(), b'artifact-body')
+
+    def test_http_private_dirs_blocked_and_artifacts_preserved(self):
+        profile = self.root/'state'/'profile-home'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile/'profile.json').write_text('{"account":"private"}')
+        self.g.profile_home = profile
+        sid = self.session['id']
+        cid = str(uuid.uuid4())
+        s = self.g.get(sid); s['conversationID'] = cid; self.g.save(s)
+        brain = profile/'.gemini/antigravity-cli/brain'/cid; brain.mkdir(parents=True)
+        artifact = brain/'summary.md'; artifact.write_text('ok-artifact')
+        empty_session = self.g.create({})
+
+        server = Server(('127.0.0.1', 0), self.g)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        base = 'http://127.0.0.1:' + str(server.server_address[1])
+
+        def request(path, method='GET', payload=None):
+            data = json.dumps(payload).encode() if payload is not None else None
+            headers = {'Authorization': 'Bearer ' + self.g.key, 'Content-Type': 'application/json'}
+            req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+            return urllib.request.urlopen(req, timeout=4)
+
+        try:
+            with request('/v1/workspace?' + urllib.parse.urlencode({'cwd': str(self.root)})) as resp:
+                self.assertNotIn('state', [e['name'] for e in json.load(resp)['entries']])
+            with request(f'/v1/sessions/{sid}/entries?scope=workspace') as resp:
+                self.assertNotIn('state', [e['name'] for e in json.load(resp)['entries']])
+
+            for label, method, path, payload in [
+                ('workspace-path', 'GET', '/v1/workspace?' + urllib.parse.urlencode({'cwd': str(self.root), 'path': 'state'}), None),
+                ('sqlite-file', 'GET', f'/v1/sessions/{sid}/files?' + urllib.parse.urlencode({'path': 'state/gateway.sqlite'}), None),
+                ('profile-file', 'GET', f'/v1/sessions/{sid}/files?' + urllib.parse.urlencode({'path': 'state/profile-home/profile.json'}), None),
+                ('create-state', 'POST', '/v1/sessions', {'cwd': str(self.root/'state')}),
+                ('create-profile', 'POST', '/v1/sessions', {'cwd': str(profile)}),
+                ('create-add-dir', 'POST', '/v1/sessions', {'additionalDirs': [str(self.root/'state')]}),
+                ('patch-cwd', 'PATCH', f'/v1/sessions/{empty_session["id"]}', {'cwd': str(self.root/'state')}),
+                ('patch-add-dir', 'PATCH', f'/v1/sessions/{empty_session["id"]}', {'additionalDirs': [str(profile)]}),
+                ('message-ref', 'POST', f'/v1/sessions/{sid}/messages', {'text': 'read', 'requestID': str(uuid.uuid4()), 'references': ['state/gateway.sqlite']}),
+            ]:
+                with self.subTest(case=label), self.assertRaises(urllib.error.HTTPError) as err:
+                    request(path, method=method, payload=payload)
+                self.assertEqual(err.exception.code, 403)
+                err.exception.close()
+
+            with request(f'/v1/sessions/{sid}/entries?scope=artifacts') as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual([e['path'] for e in json.load(resp)['entries']], [str(artifact)])
+            with request(f'/v1/sessions/{sid}/files?' + urllib.parse.urlencode({'path': str(artifact)})) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b'ok-artifact')
+        finally:
+            server.shutdown(); server.server_close(); thread.join(3)
+
 
 if __name__ == '__main__': unittest.main()

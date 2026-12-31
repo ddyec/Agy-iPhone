@@ -275,6 +275,19 @@ class Gateway:
                 result.append(item)
             return sorted(result, key=lambda s: float(s.get("modified") or 0), reverse=True)
 
+    def _private_dirs(self):
+        dirs = [self.directory.resolve()]
+        if self.profile_home:
+            dirs.append(Path(self.profile_home).resolve())
+        return tuple(dirs)
+
+    def _is_private_path(self, candidate):
+        try:
+            resolved = Path(candidate).resolve()
+        except (OSError, RuntimeError):
+            resolved = Path(os.path.abspath(candidate))
+        return any(resolved == private or private in resolved.parents for private in self._private_dirs())
+
     def workspace(self, value):
         try:
             p = Path(value).resolve(strict=True)
@@ -284,6 +297,8 @@ class Gateway:
             raise Failure(403, "工作目录不在允许范围内")
         if any(part in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"}
                for root in self.roots if p == root or root in p.parents for part in p.relative_to(root).parts):
+            raise Failure(403, "不能将凭据或内部配置目录作为工作区")
+        if self._is_private_path(p):
             raise Failure(403, "不能将凭据或内部配置目录作为工作区")
         return str(p)
 
@@ -1514,6 +1529,8 @@ class Gateway:
             anchor = root if anchor is None else anchor
             if any(part in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"} for part in relative.parts):
                 raise Failure(403, "不能访问凭据或内部配置目录")
+            if scope != "artifacts" and self._is_private_path(root / relative):
+                raise Failure(403, "不能访问凭据或内部配置目录")
             fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(fd)
             for part in prefix + relative.parts:
                 fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd); descriptors.append(fd)
@@ -1530,6 +1547,7 @@ class Gateway:
                     # Credentials and gateway state must never be listed as work files.
                     if entry.name in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"}: continue
                     full = root/relative/entry.name
+                    if scope != "artifacts" and self._is_private_path(full): continue
                     entries.append({"name": names.get(str(full), entry.name), "path": str(full), "directory": stat.S_ISDIR(metadata.st_mode),
                                     "size": metadata.st_size, "modified": metadata.st_mtime})
             result["entries"] = sorted(entries, key=lambda e: (not e["directory"], e["name"].casefold()))
@@ -1592,6 +1610,8 @@ class Gateway:
         if base is None: raise Failure(403, "文件不在此会话的允许范围")
         if any(part in {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"} for part in components):
             raise Failure(403, "不能访问凭据或内部配置目录")
+        if (artifacts_root is None or base != artifacts_root) and self._is_private_path(base.joinpath(*components)):
+            raise Failure(403, "不能访问凭据或内部配置目录")
         descriptors = []
         try:
             anchor = base
@@ -1643,7 +1663,6 @@ class Gateway:
         self._open_checked_file(cwd, str(target), [cwd], directory=True)
         relative_root = target.relative_to(cwd)
         excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".build", ".swiftpm", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
-        private_roots = [self.directory.resolve()] + ([self.profile_home] if self.profile_home else [])
         archive = tempfile.TemporaryFile(mode="w+b")
         total, count = 0, 0
         queue = [relative_root]
@@ -1655,7 +1674,7 @@ class Gateway:
                     for entry in listing["entries"]:
                         name = entry["name"]
                         candidate = Path(entry["path"])
-                        if any(private == candidate or private in candidate.parents for private in private_roots): continue
+                        if self._is_private_path(candidate): continue
                         if name in excluded or name.startswith(".env") or name.endswith((".pem", ".key", ".pfx", ".p12")): continue
                         count += 1
                         if count > 5000: raise Failure(413, "项目快照最多 5000 项，请选择更小的项目目录")
