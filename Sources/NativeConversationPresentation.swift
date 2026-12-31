@@ -8,6 +8,21 @@ enum NativeOutputMode: String, CaseIterable, Identifiable {
     }
 }
 
+struct NativeSettledProcessSummary: Equatable {
+    let title: String
+    let detail: String
+    let totalAdded: Int
+    let totalRemoved: Int
+    let editFileCount: Int
+    let readCount: Int
+    let commandCount: Int
+    let searchCount: Int
+    let otherToolCount: Int
+    let thinkingCount: Int
+    let failedCount: Int
+    let totalToolCount: Int
+}
+
 struct NativeConversationTurn: Identifiable, Equatable {
     let id: String
     var user: ChatMessage?
@@ -21,6 +36,7 @@ struct NativeConversationTurn: Identifiable, Equatable {
     var fileChanges: [NativeFileDiffStat] = []
     var toolDiffCounts: [String: NativeDiffCounts] = [:]
     var surfacedToolSVGs: [String] = []
+    var settledSummary: NativeSettledProcessSummary? = nil
     var fingerprint: Int = 0
 
     static func == (lhs: NativeConversationTurn, rhs: NativeConversationTurn) -> Bool {
@@ -65,6 +81,7 @@ enum NativeConversationPresentation {
             : fileDiffStatsWithToolCounts(from: tools)
         let diffs = diffResult.stats
         let toolCounts = diffResult.counts
+        let summary = (!active && !sec.isEmpty) ? summarizeSettled(sections: sec, fileChanges: diffs) : nil
         let svgs: [String]
         if active || tools.isEmpty {
             svgs = []
@@ -117,6 +134,7 @@ enum NativeConversationPresentation {
             fileChanges: diffs,
             toolDiffCounts: toolCounts,
             surfacedToolSVGs: svgs,
+            settledSummary: summary,
             fingerprint: hasher.finalize()
         )
     }
@@ -799,7 +817,7 @@ extension NativeConversationPresentation {
         return (stats, toolCounts)
     }
 
-    private static func splitTwoTonePath(_ normalizedPath: String) -> (fileName: String, directory: String) {
+    static func splitTwoTonePath(_ normalizedPath: String) -> (fileName: String, directory: String) {
         let parts = normalizedPath.split(separator: "/").map(String.init)
         guard let fileName = parts.last else { return (normalizedPath, "") }
         guard parts.count >= 2 else { return (fileName, "") }
@@ -819,6 +837,114 @@ struct NativeProcessSection: Identifiable, Equatable {
 }
 
 extension NativeConversationPresentation {
+    static func summarizeSettled(sections: [NativeProcessSection], fileChanges: [NativeFileDiffStat]) -> NativeSettledProcessSummary {
+        var thinkingCount = 0
+        var readFiles = Set<String>()
+        var readOps = 0
+        var editOps = 0
+        var commandCount = 0
+        var searchCount = 0
+        var otherToolCount = 0
+        var failedCount = 0
+        var allTools: [ChatMessage] = []
+
+        for section in sections {
+            if section.kind == .thinking {
+                thinkingCount += section.messages.count
+                continue
+            }
+            guard section.kind == .tools else { continue }
+            for message in section.messages {
+                allTools.append(message)
+                if message.value["isError"].bool || !message.value["errorMessage"].string.isEmpty {
+                    failedCount += 1
+                }
+                let name: String
+                let params: WireValue
+                if message.role == "bashExecution" {
+                    name = "bash"
+                    params = .null
+                } else if let call = message.content.first(where: { $0["type"].string == "toolCall" }) {
+                    name = (call["name"].string.isEmpty ? call["toolName"].string : call["name"].string).trimmingCharacters(in: .whitespacesAndNewlines)
+                    params = call["arguments"]
+                } else {
+                    name = message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    params = message.value["details"]
+                }
+
+                switch name {
+                case "edit", "edit_file", "replace_file_content", "multi_replace_file_content",
+                     "write", "write_file", "write_to_file":
+                    editOps += 1
+                case "read", "read_file", "view_file":
+                    readOps += 1
+                    if let rawPath = stringCI(params, keys: ["Path", "TargetFile", "AbsolutePath", "path", "file_path"]) {
+                        let short = compactPath(rawPath)
+                        if !short.isEmpty { readFiles.insert(short.lowercased()) }
+                    }
+                case "bash", "run_command":
+                    commandCount += 1
+                case "grep", "grep_search", "find", "find_by_name", "list_dir",
+                     "search_web", "read_url_content":
+                    searchCount += 1
+                default:
+                    otherToolCount += 1
+                }
+            }
+        }
+
+        let totalAdded = fileChanges.reduce(0) { $0 + $1.added }
+        let totalRemoved = fileChanges.reduce(0) { $0 + $1.removed }
+        let effectiveReads = readFiles.isEmpty ? readOps : readFiles.count
+
+        var parts: [String] = []
+        if !fileChanges.isEmpty {
+            parts.append("修改 \(fileChanges.count) 个文件")
+        } else if editOps > 0 {
+            parts.append("修改文件 \(editOps) 次")
+        }
+        if effectiveReads > 0 { parts.append("读取 \(effectiveReads) 个文件") }
+        if commandCount > 0 { parts.append("执行 \(commandCount) 条命令") }
+        if searchCount > 0 { parts.append("检索 \(searchCount) 次") }
+        if otherToolCount > 0 { parts.append("调用 \(otherToolCount) 项工具") }
+        if failedCount > 0 { parts.append("\(failedCount) 项失败") }
+        if thinkingCount > 0 { parts.append("\(thinkingCount) 段思考") }
+
+        let title = parts.isEmpty ? "共 \(sections.count) 组过程" : parts.joined(separator: " · ")
+
+        let detail: String
+        if !fileChanges.isEmpty {
+            let shown = fileChanges.prefix(3).map(\.fileName)
+            let more = fileChanges.count > shown.count ? " 等 \(fileChanges.count) 个文件" : ""
+            detail = shown.joined(separator: "、") + more
+        } else if !allTools.isEmpty {
+            detail = toolGroupPreview(allTools)
+        } else if let firstThink = sections.first(where: { $0.kind == .thinking })?.messages.first {
+            let line = firstThink.text
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# *>- ")) }
+                .first { !$0.isEmpty } ?? ""
+            detail = truncate(line, 72)
+        } else {
+            detail = "点击展开完整思考与执行步骤"
+        }
+
+        return NativeSettledProcessSummary(
+            title: title,
+            detail: detail,
+            totalAdded: totalAdded,
+            totalRemoved: totalRemoved,
+            editFileCount: fileChanges.count,
+            readCount: effectiveReads,
+            commandCount: commandCount,
+            searchCount: searchCount,
+            otherToolCount: otherToolCount,
+            thinkingCount: thinkingCount,
+            failedCount: failedCount,
+            totalToolCount: allTools.count
+        )
+    }
+
     static func summaryExcerpt(_ text: String) -> String {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let paragraph = normalized.components(separatedBy: "\n\n").first ?? normalized

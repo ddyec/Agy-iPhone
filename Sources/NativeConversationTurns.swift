@@ -4,401 +4,414 @@ import UIKit
 struct NativeConversationTurns: View {
     let turns: [NativeConversationTurn]
     let mode: NativeOutputMode
+
     var body: some View {
-        ForEach(turns) { turn in NativeTurnTimeline(turn: turn, mode: mode).equatable() }
+        ForEach(turns) { turn in
+            NativeTurnTimeline(turn: turn, mode: mode).equatable()
+        }
     }
 }
 
 private struct NativeTurnTimeline: View, Equatable {
     let turn: NativeConversationTurn
     let mode: NativeOutputMode
-    @State private var thinkingExpanded = false
-    @State private var executionExpanded = false
+    @State private var processExpanded = false
 
     static func == (lhs: NativeTurnTimeline, rhs: NativeTurnTimeline) -> Bool {
         lhs.mode == rhs.mode && lhs.turn == rhs.turn
     }
 
     private var sections: [NativeProcessSection] { turn.sections }
-    private var thinkingMessages: [ChatMessage] { turn.thinkingMessages }
-    private var executionSections: [NativeProcessSection] { turn.executionSections }
-    private var toolMessages: [ChatMessage] { turn.toolMessages }
+    private var guidanceMessages: [ChatMessage] { sections.filter { $0.kind == .guidance }.flatMap(\.messages) }
+    private var nonGuidanceSections: [NativeProcessSection] { sections.filter { $0.kind != .guidance } }
     private var fileChanges: [NativeFileDiffStat] { turn.fileChanges }
     private var surfacedToolSVGs: [String] { turn.surfacedToolSVGs }
+
+    private var settledSummary: NativeSettledProcessSummary {
+        turn.settledSummary ?? NativeConversationPresentation.summarizeSettled(sections: sections, fileChanges: fileChanges)
+    }
+
+    private var runningStatusLabel: String {
+        let count = turn.toolMessages.count
+        if mode == .conclusion {
+            return count > 0 ? "AGY 正在执行（已完成 \(count) 项操作）…" : "AGY 正在思考…"
+        }
+        return count > 0 ? "AGY 正在执行（已进行 \(count) 项操作）…" : "AGY 正在思考…"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let user = turn.user {
                 NativeMessageRow(message: user).equatable().id(user.id)
             }
-            if turn.running {
-                if mode != .conclusion {
-                    runningProcess
-                }
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("AGY 正在思考与执行…")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(NativeTheme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(NativeTheme.border, lineWidth: 0.5))
-            } else {
-                settledProcess
-                if !executionExpanded && !surfacedToolSVGs.isEmpty {
-                    ForEach(surfacedToolSVGs, id: \.self) { svg in
-                        NativeMediaPreview(svgMarkup: svg)
-                    }
-                }
+
+            switch mode {
+            case .original:
+                originalBody
+            case .steps:
+                stepsBody
+            case .conclusion:
+                conclusionBody
             }
-            if let final = turn.conclusion {
-                NativeMessageRow(message: final).equatable().id(final.id)
-            }
+
             if !turn.running && !fileChanges.isEmpty {
                 NativeEditedFilesCard(changes: fileChanges)
-            }
-            if !turn.running, turn.conclusion == nil, !turn.process.isEmpty {
-                Text("本轮未产生最终答复，可展开上方过程查看执行结果。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: turn.running) { _, running in
             if !running {
-                thinkingExpanded = false
-                executionExpanded = false
-            }
-        }
-    }
-
-    private var runningProcess: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(sections) { section in
-                switch section.kind {
-                case .guidance:
-                    ForEach(section.messages) { message in
-                        NativeMessageRow(message: message)
-                    }
-                case .thinking:
-                    ForEach(section.messages) { message in
-                        NativeThinkingCard(message: message)
-                            .id(message.id + "-working")
-                    }
-                case .summary:
-                    ForEach(section.messages) { message in
-                        NativeSummaryCard(message: message)
-                            .id(message.id + "-working")
-                    }
-                case .tools:
-                    NativeToolGroup(section: section, defaultExpanded: true, toolDiffCounts: turn.toolDiffCounts)
-                        .id(section.id + "-working")
+                withAnimation(NativeTheme.cardSpring) {
+                    processExpanded = false
                 }
             }
         }
     }
 
-    @ViewBuilder private var settledProcess: some View {
-        if !thinkingMessages.isEmpty || !executionSections.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                if !thinkingMessages.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            thinkingExpanded.toggle()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "brain")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.purple)
-                                Text(thinkingExpanded ? "收起思考过程" : "思考过程")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                if !thinkingExpanded, let first = thinkingMessages.first {
-                                    Text(firstLineExcerpt(first.text))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 4)
-                                Text("\(thinkingMessages.count) 段")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                Image(systemName: thinkingExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(NativeTheme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
-                        }
-                        .buttonStyle(.plain)
+    // MARK: - 原版: Full Interleaved Timeline (Expanded by Default)
 
-                        if thinkingExpanded {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(thinkingMessages) { message in
-                                    NativeThinkingCard(message: message, initiallyExpanded: true)
-                                }
-                            }
-                            .padding(.leading, 4)
-                        }
+    @ViewBuilder private var originalBody: some View {
+        if !sections.isEmpty {
+            NativeTimelineSectionsView(
+                sections: sections,
+                isRunning: turn.running,
+                expandAllThinking: true,
+                maxInlineSections: 0,
+                toolDiffCounts: turn.toolDiffCounts
+            )
+        }
+        if let final = turn.conclusion {
+            NativeMessageRow(message: final).equatable().id(final.id)
+        }
+        if turn.running {
+            runningStatusPill(text: "AGY 正在输出…")
+        }
+    }
+
+    // MARK: - 思考与执行: Live Interleaved Timeline -> Unified Settled Summary + Final Answer
+
+    @ViewBuilder private var stepsBody: some View {
+        if turn.running {
+            if !sections.isEmpty {
+                NativeTimelineSectionsView(
+                    sections: sections,
+                    isRunning: true,
+                    expandAllThinking: false,
+                    maxInlineSections: 18,
+                    toolDiffCounts: turn.toolDiffCounts
+                )
+            }
+            runningStatusPill(text: runningStatusLabel)
+        } else if let final = turn.conclusion {
+            if !nonGuidanceSections.isEmpty {
+                NativeSettledProcessBar(
+                    summary: settledSummary,
+                    sections: sections,
+                    toolDiffCounts: turn.toolDiffCounts,
+                    expanded: $processExpanded
+                )
+            }
+            if !processExpanded {
+                surfacedArtifacts
+            }
+            NativeMessageRow(message: final).equatable().id(final.id)
+        } else if !sections.isEmpty {
+            NativeTimelineSectionsView(
+                sections: sections,
+                isRunning: false,
+                expandAllThinking: false,
+                maxInlineSections: 14,
+                toolDiffCounts: turn.toolDiffCounts
+            )
+            if !surfacedToolSVGs.isEmpty {
+                ForEach(surfacedToolSVGs, id: \.self) { svg in
+                    NativeMediaPreview(svgMarkup: svg)
+                }
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                    .font(.caption)
+                Text("本轮未产生额外总结，上方已展示完整思考与执行步骤。")
+                    .font(.caption)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+        }
+    }
+
+    // MARK: - 结论优先: Final Answer First -> Unified Settled Summary Below
+
+    @ViewBuilder private var conclusionBody: some View {
+        if turn.running {
+            if !guidanceMessages.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(guidanceMessages) { message in
+                        NativeMessageRow(message: message).equatable().id(message.id)
                     }
                 }
-
-                if !executionSections.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            executionExpanded.toggle()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "terminal")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(NativeTheme.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(executionExpanded ? "收起执行记录" : "执行操作")
-                                            .font(.footnote.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        if !toolMessages.isEmpty {
-                                            Text("\(toolMessages.count) 项工具")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    if !executionExpanded {
-                                        Text(executionPreview)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                    }
-                                }
-                                Spacer(minLength: 4)
-                                Image(systemName: executionExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(NativeTheme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
-                        }
-                        .buttonStyle(.plain)
-
-                        if executionExpanded {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(executionSections) { section in
-                                    switch section.kind {
-                                    case .guidance:
-                                        ForEach(section.messages) { message in
-                                            NativeMessageRow(message: message)
-                                        }
-                                    case .summary:
-                                        ForEach(section.messages) { message in
-                                            NativeSummaryCard(message: message)
-                                                .id(message.id + "-finished")
-                                        }
-                                    case .tools:
-                                        NativeToolGroup(section: section, defaultExpanded: true, toolDiffCounts: turn.toolDiffCounts)
-                                            .id(section.id + "-finished")
-                                    case .thinking:
-                                        EmptyView()
-                                    }
-                                }
-                            }
-                            .padding(.leading, 4)
-                        }
-                    }
+            }
+            runningStatusPill(text: runningStatusLabel)
+        } else {
+            if let final = turn.conclusion {
+                NativeMessageRow(message: final).equatable().id(final.id)
+            }
+            if !processExpanded {
+                surfacedArtifacts
+            }
+            if !nonGuidanceSections.isEmpty {
+                NativeSettledProcessBar(
+                    summary: settledSummary,
+                    sections: sections,
+                    toolDiffCounts: turn.toolDiffCounts,
+                    expanded: $processExpanded
+                )
+            }
+            if turn.conclusion == nil && !turn.process.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                    Text("本轮未产生最终答复，可展开上方过程查看执行结果。")
+                        .font(.caption)
                 }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
             }
         }
     }
 
-    private var executionPreview: String {
-        if !toolMessages.isEmpty {
-            return NativeConversationPresentation.toolGroupPreview(toolMessages)
+    @ViewBuilder private var surfacedArtifacts: some View {
+        if !guidanceMessages.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(guidanceMessages) { message in
+                    NativeMessageRow(message: message).equatable().id(message.id + "-surfaced")
+                }
+            }
         }
-        if let firstSummary = executionSections.first(where: { $0.kind == .summary })?.messages.first {
-            return firstLineExcerpt(firstSummary.text)
+        if !surfacedToolSVGs.isEmpty {
+            ForEach(surfacedToolSVGs, id: \.self) { svg in
+                NativeMediaPreview(svgMarkup: svg)
+            }
         }
-        return "查看完整执行步骤"
     }
 
-    private func firstLineExcerpt(_ raw: String) -> String {
-        let line = raw.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# *>-")) }
-            .first { !$0.isEmpty } ?? ""
-        return line.count > 42 ? String(line.prefix(42)) + "…" : line
+    private func runningStatusPill(text: String) -> some View {
+        HStack(spacing: 9) {
+            ProgressView().controlSize(.small)
+            Text(text)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .glassEffect(.regular.tint(NativeTheme.accent.opacity(0.08)), in: Capsule())
     }
 }
 
-private struct NativeToolGroup: View {
-    let section: NativeProcessSection
-    var defaultExpanded = false
-    var toolDiffCounts: [String: NativeDiffCounts] = [:]
-    @State private var expanded: Bool
-    private var active: Bool { section.messages.contains { ["ACTIVE", "RUNNING"].contains($0.value["toolState"].string) } }
-    private var hasError: Bool { section.messages.contains { $0.value["isError"].bool } }
+// MARK: - Unified Settled Process Summary Bar (AGY-PC Interleaved Expand)
 
-    init(section: NativeProcessSection, defaultExpanded: Bool = false, toolDiffCounts: [String: NativeDiffCounts] = [:]) {
-        self.section = section
-        self.defaultExpanded = defaultExpanded
-        self.toolDiffCounts = toolDiffCounts
-        _expanded = State(initialValue: defaultExpanded)
+private struct NativeSettledProcessBar: View {
+    let summary: NativeSettledProcessSummary
+    let sections: [NativeProcessSection]
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
+    @Binding var expanded: Bool
+
+    private var hasError: Bool { summary.failedCount > 0 }
+
+    private var iconName: String {
+        if hasError { return "exclamationmark.triangle.fill" }
+        if summary.totalToolCount > 0 && summary.thinkingCount > 0 { return "sparkles.rectangle.stack.fill" }
+        if summary.thinkingCount > 0 { return "brain" }
+        return "terminal.fill"
+    }
+
+    private var iconTint: Color {
+        if hasError { return NativeTheme.warning }
+        if summary.totalToolCount == 0 && summary.thinkingCount > 0 { return NativeTheme.thinking }
+        return NativeTheme.accent
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             Button {
-                expanded.toggle()
+                withAnimation(NativeTheme.cardSpring) {
+                    expanded.toggle()
+                }
             } label: {
-                HStack(spacing: 8) {
-                    if active {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: hasError ? "exclamationmark.triangle.fill" : "hammer.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(hasError ? .orange : NativeTheme.accent)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("执行步骤 · \(section.messages.count) 项")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(hasError ? .orange : .primary)
-                        if !expanded {
-                            Text(NativeConversationPresentation.toolGroupPreview(section.messages))
-                                .font(.caption2)
+                HStack(spacing: 10) {
+                    Image(systemName: iconName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(iconTint)
+                        .frame(width: 28, height: 28)
+                        .background(iconTint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(summary.title)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(hasError ? NativeTheme.warning : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if !expanded && !summary.detail.isEmpty {
+                            Text(summary.detail)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
+
                     Spacer(minLength: 4)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+
+                    HStack(spacing: 5) {
+                        Text(expanded ? "收起" : "展开")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.vertical, 9.5)
+                .agyCard(
+                    cornerRadius: 16,
+                    fill: NativeTheme.surface.opacity(0.92),
+                    border: hasError ? NativeTheme.warning.opacity(0.45) : NativeTheme.border
+                )
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AGYCardPressStyle(scale: 0.985))
 
             if expanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(section.messages) { message in
-                        NativeToolActionRow(message: message, precomputedCounts: toolDiffCounts[message.id]).equatable()
-                    }
-                }
+                NativeTimelineSectionsView(
+                    sections: sections,
+                    isRunning: false,
+                    expandAllThinking: false,
+                    maxInlineSections: 0,
+                    toolDiffCounts: toolDiffCounts
+                )
+                .padding(.leading, 4)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
     }
 }
 
-private struct NativeToolActionRow: View, Equatable {
-    let message: ChatMessage
-    let precomputedCounts: NativeDiffCounts?
-    @State private var showDetail = false
+// MARK: - Interleaved Timeline Sections with Early-Section Folding
 
-    static func == (lhs: NativeToolActionRow, rhs: NativeToolActionRow) -> Bool {
-        lhs.message.id == rhs.message.id
-            && lhs.precomputedCounts == rhs.precomputedCounts
-            && lhs.message.value["toolState"].string == rhs.message.value["toolState"].string
-            && lhs.message.value["isError"].bool == rhs.message.value["isError"].bool
-            && lhs.message.value["toolOutput"].string.utf8.count == rhs.message.value["toolOutput"].string.utf8.count
+private struct NativeTimelineSectionsView: View {
+    let sections: [NativeProcessSection]
+    let isRunning: Bool
+    let expandAllThinking: Bool
+    let maxInlineSections: Int
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
+
+    @State private var showEarly = false
+
+    private var inlineStart: Int {
+        guard maxInlineSections > 0, sections.count > maxInlineSections else { return 0 }
+        return sections.count - max(6, maxInlineSections / 2)
+    }
+
+    private func earlyFoldLabel(for early: ArraySlice<NativeProcessSection>) -> String {
+        let earlyToolCount = early.filter { $0.kind == .tools }.reduce(0) { $0 + $1.messages.count }
+        let earlyThinkCount = early.filter { $0.kind == .thinking }.reduce(0) { $0 + $1.messages.count }
+        var parts: [String] = []
+        if earlyThinkCount > 0 { parts.append("\(earlyThinkCount) 段思考") }
+        if earlyToolCount > 0 { parts.append("\(earlyToolCount) 项执行") }
+        if parts.isEmpty {
+            return showEarly ? "收起更早的 \(early.count) 组过程" : "展开更早的 \(early.count) 组过程"
+        }
+        let prefix = showEarly ? "收起更早的过程" : "展开更早的过程"
+        return "\(prefix)（\(parts.joined(separator: " · "))）"
     }
 
     var body: some View {
-        let brief = NativeConversationPresentation.toolBrief(message)
-        let counts = precomputedCounts ?? NativeConversationPresentation.computeToolDiffCounts(message)
-        let failed = message.value["isError"].bool
-        let active = ["ACTIVE", "RUNNING"].contains(message.value["toolState"].string)
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                showDetail.toggle()
-            } label: {
-                HStack(spacing: 8) {
-                    if active {
-                        ProgressView().controlSize(.mini).frame(width: 16)
-                    } else {
-                        Image(systemName: failed ? "exclamationmark.triangle.fill" : brief.icon)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(failed ? .orange : NativeTheme.accent)
-                            .frame(width: 16)
+        let start = inlineStart
+        VStack(alignment: .leading, spacing: 9) {
+            if start > 0 {
+                let early = sections[..<start]
+                Button {
+                    withAnimation(NativeTheme.cardSpring) {
+                        showEarly.toggle()
                     }
-                    Text(brief.action)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(failed ? .orange : .primary)
-                    if !brief.detail.isEmpty {
-                        Text(brief.detail)
-                            .font(.system(.caption, design: .monospaced))
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: showEarly ? "chevron.up.circle.fill" : "clock.arrow.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(earlyFoldLabel(for: early))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
                     }
-                    Spacer(minLength: 4)
-                    if counts.added > 0 || counts.removed > 0 {
-                        NativeDiffBadge(added: counts.added, removed: counts.removed)
-                    }
-                    if failed {
-                        Text("失败")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-                    Image(systemName: showDetail ? "chevron.up" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Color(uiColor: .tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                if showEarly {
+                    ForEach(Array(early)) { section in
+                        sectionView(section, defaultExpandTools: expandAllThinking || section.messages.count <= 6)
+                    }
+                    .transition(.opacity)
+                }
             }
-            .buttonStyle(.plain)
 
-            NativeMessageMedia(message: message)
-
-            if showDetail {
-                let diff = NativeConversationPresentation.computeToolDiff(message)
-                Divider().opacity(0.45)
-                VStack(alignment: .leading, spacing: 8) {
-                    if !diff.lines.isEmpty {
-                        NativeUnifiedDiffView(lines: diff.lines, maxHeight: 240)
-                    }
-                    if message.value["details"] != .null {
-                        let paramsPretty = message.value["details"].pretty
-                        if !paramsPretty.isEmpty && paramsPretty != "{}" {
-                            NativeCodeBlock(language: "参数", code: paramsPretty, collapsed: false)
-                        }
-                    }
-                    ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
-                        if block["type"].string == "text" {
-                            let textStr = block["text"].string
-                            if !textStr.isEmpty {
-                                NativeMarkdown(text: textStr, secondary: true).equatable()
-                            }
-                        } else if block["type"].string == "toolCall" {
-                            NativeCodeBlock(
-                                language: "参数",
-                                code: block["rawInput"].string.isEmpty ? block["arguments"].pretty : block["rawInput"].string,
-                                collapsed: false
-                            )
-                        }
-                    }
-                }
+            ForEach(Array(sections[start...])) { section in
+                let expandTools = isRunning || expandAllThinking || section.messages.count <= 6
+                sectionView(section, defaultExpandTools: expandTools)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(failed ? Color.orange.opacity(0.45) : NativeTheme.border, lineWidth: 0.5))
+    }
+
+    @ViewBuilder
+    private func sectionView(_ section: NativeProcessSection, defaultExpandTools: Bool) -> some View {
+        switch section.kind {
+        case .guidance:
+            ForEach(section.messages) { message in
+                NativeMessageRow(message: message).equatable()
+            }
+        case .thinking:
+            ForEach(section.messages) { message in
+                NativeThinkingCard(message: message, initiallyExpanded: expandAllThinking)
+                    .id(message.id + (isRunning ? "-live" : "-done"))
+            }
+        case .summary:
+            ForEach(section.messages) { message in
+                NativeSummaryCard(message: message, initiallyExpanded: expandAllThinking)
+                    .id(message.id + (isRunning ? "-live" : "-done"))
+            }
+        case .tools:
+            NativeToolGroupView(section: section, defaultExpanded: defaultExpandTools, toolDiffCounts: toolDiffCounts)
+                .id(section.id + (isRunning ? "-live" : "-done"))
+        }
     }
 }
+
+// MARK: - Quiet Violet-Rail Thinking Card
 
 private struct NativeThinkingCard: View {
     let message: ChatMessage
     var initiallyExpanded = false
     @State private var expanded: Bool
-    private var excerpt: String { NativeConversationPresentation.summaryExcerpt(message.text) }
+
+    private var fullText: String {
+        message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var excerpt: String {
+        NativeConversationPresentation.summaryExcerpt(fullText)
+    }
+
+    private var isTruncated: Bool {
+        excerpt != fullText
+    }
 
     init(message: ChatMessage, initiallyExpanded: Bool = false) {
         self.message = message
@@ -407,75 +420,123 @@ private struct NativeThinkingCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "brain")
-                    .font(.caption2)
-                    .foregroundStyle(.purple)
-                Text("思考")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    Button(expanded ? "收起" : "展开") { expanded.toggle() }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(NativeTheme.accent)
+        HStack(alignment: .top, spacing: 10) {
+            Capsule()
+                .fill(NativeTheme.thinking.opacity(0.62))
+                .frame(width: 2.5)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "brain")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.thinking)
+                    Text("思考")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if isTruncated {
+                        Button(expanded ? "收起" : "展开") {
+                            withAnimation(NativeTheme.cardSpring) { expanded.toggle() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.thinking)
+                        .buttonStyle(.plain)
+                    }
                 }
+                NativeMarkdown(text: (expanded || !isTruncated) ? fullText : excerpt, secondary: true).equatable()
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
-        .padding(12)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9.5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .background(NativeTheme.surface.opacity(0.62), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
+
+// MARK: - Stage Progress (Summary) Card
 
 private struct NativeSummaryCard: View {
     let message: ChatMessage
-    @State private var expanded = false
-    private var excerpt: String { NativeConversationPresentation.summaryExcerpt(message.text) }
+    var initiallyExpanded = false
+    @State private var expanded: Bool
+
+    private var fullText: String {
+        message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var excerpt: String {
+        NativeConversationPresentation.summaryExcerpt(fullText)
+    }
+
+    private var isTruncated: Bool {
+        excerpt != fullText
+    }
+
+    init(message: ChatMessage, initiallyExpanded: Bool = false) {
+        self.message = message
+        self.initiallyExpanded = initiallyExpanded
+        _expanded = State(initialValue: initiallyExpanded)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "text.bubble")
-                    .font(.caption2)
-                    .foregroundStyle(NativeTheme.accent)
-                Text("阶段进展")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if excerpt != message.text.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    Button(expanded ? "收起" : "展开") { expanded.toggle() }
-                        .font(.caption2.weight(.medium))
+        HStack(alignment: .top, spacing: 10) {
+            Capsule()
+                .fill(NativeTheme.accent.opacity(0.62))
+                .frame(width: 2.5)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(NativeTheme.accent)
+                    Text("阶段进展")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if isTruncated {
+                        Button(expanded ? "收起" : "展开") {
+                            withAnimation(NativeTheme.cardSpring) { expanded.toggle() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NativeTheme.accent)
+                        .buttonStyle(.plain)
+                    }
                 }
+                NativeMarkdown(text: (expanded || !isTruncated) ? fullText : excerpt, secondary: true).equatable()
             }
-            NativeMarkdown(text: expanded ? message.text : excerpt, secondary: true).equatable()
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 15, fill: NativeTheme.surface.opacity(0.86))
     }
 }
 
-private struct NativeDiffBadge: View {
+// MARK: - Diff Badge & Codex-Style Edited Files Card
+
+struct NativeDiffBadge: View {
     let added: Int
     let removed: Int
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             if added > 0 {
                 Text("+\(added)")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(NativeTheme.success)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(NativeTheme.success.opacity(0.13), in: Capsule())
             }
             if removed > 0 {
                 Text("-\(removed)")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(NativeTheme.danger)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(NativeTheme.danger.opacity(0.13), in: Capsule())
             }
         }
     }
@@ -497,23 +558,28 @@ private struct NativeEditedFilesCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                expanded.toggle()
+                withAnimation(NativeTheme.cardSpring) {
+                    expanded.toggle()
+                }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.badge.gearshape")
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.badge.gearshape.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(NativeTheme.accent)
+                        .frame(width: 26, height: 26)
+                        .background(NativeTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     Text("已修改 \(changes.count) 个文件")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
                     NativeDiffBadge(added: totalAdded, removed: totalRemoved)
                     Spacer(minLength: 4)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -525,14 +591,11 @@ private struct NativeEditedFilesCard: View {
                         Button {
                             inspected = stat
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc.text")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 16)
-                                HStack(spacing: 5) {
+                            HStack(spacing: 10) {
+                                AGYFileIconBadge(name: stat.fileName, isDirectory: false, size: 28)
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(stat.fileName)
-                                        .font(.system(.footnote, design: .monospaced).weight(.medium))
+                                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     if !stat.directory.isEmpty {
@@ -552,31 +615,30 @@ private struct NativeEditedFilesCard: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9.5)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         if index + 1 < changes.count {
-                            Divider().padding(.leading, 37).opacity(0.4)
+                            Divider().padding(.leading, 52).opacity(0.4)
                         }
                     }
                 }
             }
         }
-        .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .agyCard(cornerRadius: 18)
         .sheet(item: $inspected) { stat in
             NativeDiffSheet(stat: stat)
         }
     }
 }
 
-private struct NativeUnifiedDiffView: View {
+struct NativeUnifiedDiffView: View {
     let lines: [NativeDiffLine]
     var maxHeight: CGFloat? = nil
 
@@ -584,23 +646,28 @@ private struct NativeUnifiedDiffView: View {
         let content = ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(lines) { line in
-                    HStack(spacing: 6) {
-                        Text(String(line.kind))
-                            .font(.system(.caption, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(prefixColor(for: line.kind))
-                            .frame(width: 12, alignment: .center)
-                        Text(line.text.isEmpty ? " " : line.text)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(textColor(for: line.kind))
-                            .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 0) {
+                        Rectangle()
+                            .fill(gutterAccent(for: line.kind))
+                            .frame(width: 3)
+                        HStack(spacing: 8) {
+                            Text(String(line.kind))
+                                .font(.system(.caption, design: .monospaced).weight(.bold))
+                                .foregroundStyle(prefixColor(for: line.kind))
+                                .frame(width: 14, alignment: .center)
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(textColor(for: line.kind))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(rowBackground(for: line.kind))
+                    .background(Rectangle().fill(rowBackground(for: line.kind)))
                 }
             }
-            .frame(minWidth: 260, alignment: .leading)
+            .frame(minWidth: 280, alignment: .leading)
         }
         .reservesHorizontalSwipe()
 
@@ -614,15 +681,18 @@ private struct NativeUnifiedDiffView: View {
                 content
             }
         }
-        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+        .background(NativeTheme.codeSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(NativeTheme.border, lineWidth: 0.6)
+        )
     }
 
     private func prefixColor(for kind: Character) -> Color {
         switch kind {
-        case "+": return .green
-        case "-": return .red
+        case "+": return NativeTheme.success
+        case "-": return NativeTheme.danger
         default: return .secondary
         }
     }
@@ -635,16 +705,24 @@ private struct NativeUnifiedDiffView: View {
         }
     }
 
+    private func gutterAccent(for kind: Character) -> Color {
+        switch kind {
+        case "+": return NativeTheme.success.opacity(0.8)
+        case "-": return NativeTheme.danger.opacity(0.8)
+        default: return .clear
+        }
+    }
+
     private func rowBackground(for kind: Character) -> Color {
         switch kind {
-        case "+": return Color.green.opacity(0.14)
-        case "-": return Color.red.opacity(0.14)
+        case "+": return NativeTheme.success.opacity(0.14)
+        case "-": return NativeTheme.danger.opacity(0.14)
         default: return .clear
         }
     }
 }
 
-private struct NativeDiffSheet: View {
+struct NativeDiffSheet: View {
     let stat: NativeFileDiffStat
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
@@ -656,23 +734,26 @@ private struct NativeDiffSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(stat.fileName)
-                                .font(.headline)
-                            Spacer()
-                            NativeDiffBadge(added: stat.added, removed: stat.removed)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 12) {
+                        AGYFileIconBadge(name: stat.fileName, isDirectory: false, size: 40)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                Text(stat.fileName)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Spacer()
+                                NativeDiffBadge(added: stat.added, removed: stat.removed)
+                            }
+                            Text(stat.path)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
-                        Text(stat.path)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                     }
-                    .padding(13)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(NativeTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NativeTheme.border, lineWidth: 0.5))
+                    .agyCard(cornerRadius: 18)
 
                     if stat.lines.isEmpty {
                         ContentUnavailableView(
@@ -682,12 +763,17 @@ private struct NativeDiffSheet: View {
                         )
                         .padding(.top, 28)
                     } else {
-                        NativeUnifiedDiffView(lines: stat.lines)
+                        VStack(alignment: .leading, spacing: 8) {
+                            AGYSectionHeader(title: "变更对比", badge: "\(stat.lines.count) 行")
+                            NativeUnifiedDiffView(lines: stat.lines)
+                        }
                     }
                 }
                 .padding(16)
             }
-            .background(NativeTheme.canvas)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .background(NativeTheme.canvas.ignoresSafeArea())
             .navigationTitle("文件改动")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -695,14 +781,15 @@ private struct NativeDiffSheet: View {
                     if !stat.lines.isEmpty {
                         Button {
                             UIPasteboard.general.string = rawDiffText
-                            copied = true
+                            withAnimation(NativeTheme.quickSpring) { copied = true }
                             Task {
                                 try? await Task.sleep(for: .seconds(1.5))
-                                copied = false
+                                withAnimation(NativeTheme.quickSpring) { copied = false }
                             }
                         } label: {
                             Label(copied ? "已复制" : "复制 Diff", systemImage: copied ? "checkmark" : "doc.on.doc")
                         }
+                        .sensoryFeedback(.success, trigger: copied)
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
