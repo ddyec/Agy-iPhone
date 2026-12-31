@@ -11,11 +11,12 @@ import uuid
 
 
 class ApprovalBridge:
-    def __init__(self, path, changed, timeout=540, guidance=None, pre_invocation=None):
+    def __init__(self, path, changed, timeout=540, guidance=None, pre_invocation=None, on_allow=None):
         self.path = str(path)
         self.changed = changed
         self.guidance = guidance
         self.pre_invocation = pre_invocation
+        self.on_allow = on_allow
         self.timeout = timeout
         self.lock = threading.RLock()
         self.tokens = {}
@@ -72,6 +73,8 @@ class ApprovalBridge:
         with self.lock:
             allowed = request["decision"] == "allow" and self.tokens.get(token) == sid
             self.requests.pop(rid, None)
+        if allowed and self.on_allow:
+            self.on_allow(sid, token, tool)
         self.publish(sid)
         return "allow" if allowed else "deny"
 

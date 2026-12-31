@@ -126,6 +126,7 @@ class Gateway:
                 self.approvals_changed,
                 guidance=self.followups.claim,
                 pre_invocation=self.claim_turn_context,
+                on_allow=self.hybrid.record_approval,
             )
         # Never resubmit an admitted prompt after a crash/restart.
         for summary in self.session_summaries():
@@ -1294,7 +1295,7 @@ class Gateway:
 
     def run(self, sid, prompt):
         process, terminal, failure, run_token = None, False, "", None
-        build_token = None
+        build_token, context_file = None, None
         try:
             s = self.get(sid)
             # stdin keeps the prompt out of process listings; no shell interpolation.
@@ -1328,7 +1329,9 @@ class Gateway:
             if s["approvalMode"] != "legacy" or s["mode"] in ("", "default"):
                 args += ["--settings", json.dumps(session_settings)]
             build_token, context_file = self.hybrid.begin(sid, run_token)
-            env["AGY_DEVICE_CONTEXT"] = str(context_file)
+            env.pop("AGY_DEVICE_CONTEXT", None)
+            if self.profile_home is not None:
+                profiles.set_device_mcp_context(self.profile_home, context_file)
             online_devices = self.hybrid.inspect(sid)["devices"]
             if online_devices:
                 helper = shlex.quote(sys.executable) + " " + shlex.quote(str(Path(__file__).with_name("device_tool.py").resolve())) + " --context " + shlex.quote(str(context_file))
@@ -1385,6 +1388,8 @@ class Gateway:
         finally:
             with self.lock:
                 self.turn_context.pop(sid, None)
+            if self.profile_home is not None and context_file is not None:
+                profiles.set_device_mcp_context(self.profile_home, None, expected=context_file)
             if build_token: self.hybrid.finish(build_token)
             if run_token and self.review: self.review.finish(run_token)
             if process and process.poll() is None:

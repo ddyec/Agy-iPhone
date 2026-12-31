@@ -2,19 +2,24 @@
 import json
 import os
 from pathlib import Path
+import posixpath
 import secrets
+import shlex
 import socketserver
 import tempfile
 import threading
 import time
 import uuid
 
+DEVICE_TOOL_PATH = Path(__file__).with_name('device_tool.py').resolve()
+SHELL_OPERATORS = {';', '&', '&&', '|', '||', '>', '>>', '<', '<<', '(', ')', '\n'}
+
 class HybridError(ValueError): pass
 
 class HybridBroker:
     def __init__(self, gateway, timeout=1200, lease=90):
         self.gateway, self.timeout, self.lease = gateway, timeout, lease
-        self.lock = threading.RLock(); self.cond = threading.Condition(self.lock); self.devices = {}; self.jobs = {}; self.contexts = {}
+        self.lock = threading.RLock(); self.cond = threading.Condition(self.lock); self.devices = {}; self.jobs = {}; self.contexts = {}; self.grants = {}
         self.directory = tempfile.TemporaryDirectory(prefix='agy-build-')
         self.path = str(Path(self.directory.name)/'tool.sock')
         broker = self
@@ -41,7 +46,10 @@ class HybridBroker:
         with self.lock:
             context=self.contexts.pop(token,None)
             if context:
-                context[2].unlink(missing_ok=True)
+                sid,review_token,ctx_file=context
+                ctx_file.unlink(missing_ok=True)
+                if review_token is not None:
+                    self.grants={k:v for k,v in self.grants.items() if not (k[0]==sid and k[1]==review_token)}
                 changed=False
                 for job in self.jobs.values():
                     if job['_token']==token and job['state'] in ('queued','running'):
@@ -53,6 +61,128 @@ class HybridBroker:
     def cancel(self, sid):
         with self.lock: tokens=[t for t,c in self.contexts.items() if c[0]==sid]
         for token in tokens:self.finish(token)
+        with self.lock:
+            self.grants={k:v for k,v in self.grants.items() if k[0]!=sid}
+
+    @staticmethod
+    def _normalize_build_args(command, subdir='.', artifacts=None):
+        if subdir is None: subdir='.'
+        if artifacts is None: artifacts=[]
+        if not isinstance(command,str) or not command.strip() or len(command.encode())>16000:raise HybridError('Invalid build command')
+        if not isinstance(artifacts,list) or len(artifacts)>7:raise HybridError('At most 7 artifact paths')
+        for p in [subdir]+artifacts:
+            if not isinstance(p,str) or not p or p.startswith(('/', '~')) or '\\' in p or '..' in Path(p).parts or '\0' in p:raise HybridError('Paths must be project-relative without parent traversal')
+        norm_subdir=posixpath.normpath(subdir)
+        norm_artifacts=tuple(posixpath.normpath(p) for p in artifacts)
+        return command, norm_subdir, norm_artifacts
+
+    @staticmethod
+    def _is_build_tool_name(name):
+        return (
+            name=='connected_device_build'
+            or name.endswith(':connected_device_build')
+            or name.endswith('/connected_device_build')
+            or name.endswith('__connected_device_build')
+            or name.endswith('.connected_device_build')
+        )
+
+    @staticmethod
+    def _parse_device_tool_command(cmd_line, active_context_files):
+        if not isinstance(cmd_line,str) or not cmd_line.strip() or '\n' in cmd_line or '\r' in cmd_line:
+            return None
+        try:
+            lexer=shlex.shlex(cmd_line,posix=True,punctuation_chars=True)
+            lexer.whitespace_split=True
+            tokens=list(lexer)
+        except ValueError:
+            return None
+        if not tokens or any(tok in SHELL_OPERATORS for tok in tokens):
+            return None
+        idx=0
+        if Path(tokens[idx]).name=='env' and len(tokens)>=3:
+            idx+=1
+        if idx<len(tokens) and Path(tokens[idx]).name.startswith('python') and idx+1<len(tokens):
+            idx+=1
+        if idx>=len(tokens):
+            return None
+        try:
+            script_path=Path(tokens[idx]).resolve()
+        except OSError:
+            return None
+        if script_path!=DEVICE_TOOL_PATH:
+            return None
+        idx+=1
+        context_arg=None
+        while idx<len(tokens) and tokens[idx]!='build':
+            tok=tokens[idx]
+            if tok=='--context' and idx+1<len(tokens):
+                context_arg=tokens[idx+1]; idx+=2
+            elif tok.startswith('--context='):
+                context_arg=tok.split('=',1)[1]; idx+=1
+            else:
+                return None
+        if not context_arg or idx>=len(tokens) or tokens[idx]!='build':
+            return None
+        if active_context_files:
+            try:
+                resolved_ctx=Path(context_arg).resolve()
+            except OSError:
+                return None
+            if resolved_ctx not in active_context_files:
+                return None
+        idx+=1
+        command=None; subdir='.'; artifacts=[]
+        while idx<len(tokens):
+            tok=tokens[idx]
+            if tok=='--command' and idx+1<len(tokens):
+                command=tokens[idx+1]; idx+=2
+            elif tok.startswith('--command='):
+                command=tok.split('=',1)[1]; idx+=1
+            elif tok=='--subdirectory' and idx+1<len(tokens):
+                subdir=tokens[idx+1]; idx+=2
+            elif tok.startswith('--subdirectory='):
+                subdir=tok.split('=',1)[1]; idx+=1
+            elif tok=='--artifact' and idx+1<len(tokens):
+                artifacts.append(tokens[idx+1]); idx+=2
+            elif tok.startswith('--artifact='):
+                artifacts.append(tok.split('=',1)[1]); idx+=1
+            else:
+                return None
+        if command is None:
+            return None
+        return command, subdir, artifacts
+
+    def record_approval(self, sid, review_token, tool):
+        if not sid or not review_token or not isinstance(tool,dict):
+            return False
+        name=tool.get('name')
+        args=tool.get('args') if isinstance(tool.get('args'),dict) else {}
+        if not isinstance(name,str):
+            return False
+        with self.lock:
+            active_files={c[2].resolve() for c in self.contexts.values() if c[0]==sid and c[1]==review_token}
+            if not active_files:
+                return False
+        extracted=None
+        if self._is_build_tool_name(name):
+            extracted=(args.get('command'), args.get('subdirectory','.'), args.get('artifacts',[]))
+        elif name=='run_command':
+            cmd_line=args.get('CommandLine')
+            if not isinstance(cmd_line,str):
+                cmd_line=args.get('command') if isinstance(args.get('command'),str) else args.get('cmd')
+            extracted=self._parse_device_tool_command(cmd_line, active_files)
+        if not extracted:
+            return False
+        try:
+            command, norm_subdir, norm_artifacts = self._normalize_build_args(*extracted)
+        except HybridError:
+            return False
+        key=(sid, review_token, command, norm_subdir, norm_artifacts)
+        with self.lock:
+            if not any(c[0]==sid and c[1]==review_token for c in self.contexts.values()):
+                return False
+            self.grants[key]=self.grants.get(key,0)+1
+        return True
 
     ALLOWED_PLATFORMS = {('macos','x86_64'),('windows','x86_64'),('windows','arm64')}
     ALLOWED_TOOLS = ('swift','xcodebuild','clang','cmake','node','npm','dotnet','cargo','python3','make','powershell','pwsh','wsl','msbuild')
@@ -90,23 +220,35 @@ class HybridBroker:
         sid,review_token,_=context
         if operation=='inspect':return self.inspect(sid)
         if operation!='build':raise HybridError('Unknown build operation')
-        command=args.get('command'); artifacts=args.get('artifacts',[]); subdir=args.get('subdirectory','.')
-        if not isinstance(command,str) or not command.strip() or len(command.encode())>16000:raise HybridError('Invalid build command')
-        if not isinstance(artifacts,list) or len(artifacts)>7:raise HybridError('At most 7 artifact paths')
-        for p in [subdir]+artifacts:
-            if not isinstance(p,str) or not p or p.startswith(('/', '~')) or '\\' in p or '..' in Path(p).parts or '\0' in p:raise HybridError('Paths must be project-relative without parent traversal')
+        command, norm_subdir, norm_artifacts = self._normalize_build_args(
+            args.get('command'), args.get('subdirectory','.'), args.get('artifacts',[])
+        )
+        session=self.gateway.get(sid)
+        requires_approval=session.get('approvalMode','legacy') not in ('turbo','legacy')
+        grant_key=(sid, review_token, command, norm_subdir, norm_artifacts) if requires_approval else None
+        if requires_approval:
+            if not review_token:
+                raise HybridError('Build requires explicit user approval')
+            with self.lock:
+                if self.grants.get(grant_key,0)<=0:
+                    raise HybridError('Build requires explicit user approval')
         devices=self.inspect(sid)['devices']
         if not devices:raise HybridError('No online Mac or Windows PC for this conversation. Open the client app and enable AI builds; do not substitute a server build for a native target.')
         device=devices[0]['deviceID']
-        # Note: In review mode, the CLI PreToolUse hook (review_hook.py) has ALREADY required and obtained
-        # explicit user approval for the `run_command` invocation of `device_tool.py build`. Requiring a second
-        # nested approval here blocks `run_command` past its 10s synchronous wait window and causes backgrounding hangs.
         with self.lock:
             if token not in self.contexts:raise HybridError('AI turn ended')
             if any(j['deviceID']==device and j['state'] in ('queued','running') for j in self.jobs.values()):raise HybridError('Mac busy; wait for the existing build')
+            if requires_approval:
+                remaining=self.grants.get(grant_key,0)
+                if remaining<=0:
+                    raise HybridError('Build requires explicit user approval')
+                if remaining==1:
+                    del self.grants[grant_key]
+                else:
+                    self.grants[grant_key]=remaining-1
             if len(self.jobs)>200:
                 self.jobs={k:j for k,j in self.jobs.items() if j['state'] in ('queued','running')}
-            jid=str(uuid.uuid4()); job={'id':jid,'sessionID':sid,'deviceID':device,'command':command,'subdirectory':subdir,'artifacts':artifacts,'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease}
+            jid=str(uuid.uuid4()); job={'id':jid,'sessionID':sid,'deviceID':device,'command':command,'subdirectory':norm_subdir,'artifacts':list(norm_artifacts),'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease}
             self.jobs[jid]=job
         with self.cond:
             while True:

@@ -4,8 +4,12 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import tempfile
+import threading
 import uuid
 import subprocess
+
+_MCP_CONFIG_LOCK = threading.Lock()
 
 
 def check_runtime(binary):
@@ -80,8 +84,60 @@ def prepare(home, roots=None):
     return json.loads(identity.read_text())["id"]
 
 
+def set_device_mcp_context(home, context_file, expected=None):
+    if home is None:
+        return
+    config = Path(home).resolve() / ".gemini/config"
+    config.mkdir(parents=True, exist_ok=True, mode=0o700)
+    mcp_file = config / "mcp_config.json"
+    mcp_server = Path(__file__).with_name("device_mcp.py").resolve()
+    with _MCP_CONFIG_LOCK:
+        mcp_cfg = _read_json_dict(mcp_file)
+        servers = mcp_cfg.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+        entry = servers.get("agy-connected-devices")
+        if not isinstance(entry, dict):
+            entry = {"command": sys.executable, "args": [str(mcp_server)]}
+        else:
+            entry = dict(entry)
+            entry.setdefault("command", sys.executable)
+            entry.setdefault("args", [str(mcp_server)])
+        env = dict(entry.get("env")) if isinstance(entry.get("env"), dict) else {}
+        if context_file is not None:
+            env["AGY_DEVICE_CONTEXT"] = str(context_file)
+            entry["env"] = env
+        else:
+            current = env.get("AGY_DEVICE_CONTEXT")
+            if expected is None or current == str(expected):
+                env.pop("AGY_DEVICE_CONTEXT", None)
+                if env:
+                    entry["env"] = env
+                else:
+                    entry.pop("env", None)
+        servers["agy-connected-devices"] = entry
+        mcp_cfg["mcpServers"] = servers
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=config, prefix=".mcp_config.", suffix=".tmp", delete=False
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(json.dumps(mcp_cfg, indent=2) + "\n")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, mcp_file)
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+
 def environment(home):
     result = os.environ.copy()
+    result.pop("AGY_DEVICE_CONTEXT", None)
     if home is not None:
         resolved = Path(home).resolve()
         result["HOME"] = str(resolved)
