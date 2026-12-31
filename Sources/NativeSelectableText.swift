@@ -16,7 +16,7 @@ private final class NativeSelectableTextCaches {
 }
 
 /// Read-only UITextView bridge that provides native iOS word/range selection
-/// handles instead of SwiftUI's whole-paragraph context-menu highlight.
+/// handles and reliable Markdown `[text](URL)` + bare URL hyperlink binding.
 struct NativeSelectableText: UIViewRepresentable {
     enum Style: Int, Equatable {
         case body, secondaryBody, callout, footnote, caption, monospacedCallout, monospacedCaption, headline, title3, title2
@@ -76,7 +76,8 @@ struct NativeSelectableText: UIViewRepresentable {
         view.tintColor = UIColor(NativeTheme.accent)
         view.linkTextAttributes = [
             .foregroundColor: UIColor(NativeTheme.accent),
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .underlineColor: UIColor(NativeTheme.accent).withAlphaComponent(0.45)
         ]
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.required, for: .vertical)
@@ -121,7 +122,8 @@ struct NativeSelectableText: UIViewRepresentable {
             let measured = uiView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
             return CGSize(width: ceil(measured.width), height: ceil(measured.height))
         }
-        let fallbackWidth = UIScreen.main.bounds.width - 64
+        let screenWidth = uiView.window?.windowScene?.screen.bounds.width ?? 393
+        let fallbackWidth = max(160, screenWidth - 64)
         let proposedWidth = proposal.width ?? fallbackWidth
         guard proposedWidth.isFinite, proposedWidth > 0 else { return nil }
         let quantizedWidth = Int(proposedWidth.rounded())
@@ -148,21 +150,22 @@ struct NativeSelectableText: UIViewRepresentable {
     }
 
     private func cachedAttributedText(cacheKey: String) -> NSAttributedString {
-        // Avoid caching custom dynamic UIColor instances with the same tag.
         let canCache = (textColor == nil) && text.utf8.count <= 65_536
         if canCache, let hit = NativeSelectableTextCaches.shared.attributed.object(forKey: cacheKey as NSString) {
             return hit
         }
-        let built = richProse ? buildRichProseAttributedText() : buildAttributedText(for: text, style: style, customColor: textColor, paragraphSpacing: 0, paragraphSpacingBefore: 0, headIndent: 0, firstLineHeadIndent: 0)
+        let built = richProse
+            ? buildRichProseAttributedText()
+            : buildAttributedText(for: text, style: style, customColor: textColor, paragraphSpacing: 0, paragraphSpacingBefore: 0, headIndent: 0, firstLineHeadIndent: 0)
         if canCache {
             NativeSelectableTextCaches.shared.attributed.setObject(built, forKey: cacheKey as NSString)
         }
         return built
     }
 
-    private static func hasInlineMarkdownSyntax(_ s: String) -> Bool {
+    private static func hasInlineMarkdownOrLinkSyntax(_ s: String) -> Bool {
         for b in s.utf8 {
-            if b == 42 || b == 95 || b == 96 || b == 91 || b == 126 { // * _ ` [ ~
+            if b == 42 || b == 95 || b == 96 || b == 91 || b == 126 || b == 58 { // * _ ` [ ~ :
                 return true
             }
         }
@@ -176,14 +179,14 @@ struct NativeSelectableText: UIViewRepresentable {
         var digits = 0
         while idx < utf8.endIndex {
             let b = utf8[idx]
-            if b >= 48 && b <= 57 { // '0'...'9'
+            if b >= 48 && b <= 57 {
                 digits += 1
                 idx = utf8.index(after: idx)
             } else {
                 break
             }
         }
-        guard digits > 0, idx < utf8.endIndex, utf8[idx] == 46 else { return nil } // '.'
+        guard digits > 0, idx < utf8.endIndex, utf8[idx] == 46 else { return nil }
         let afterDot = utf8.index(after: idx)
         guard afterDot < utf8.endIndex, utf8[afterDot] == 32 || utf8[afterDot] == 9 else { return nil }
         var contentStart = utf8.index(after: afterDot)
@@ -226,7 +229,7 @@ struct NativeSelectableText: UIViewRepresentable {
             appendBreak()
             let prefixAttr = NSAttributedString(string: "│ ", attributes: [
                 .font: Style.secondaryBody.baseFont,
-                .foregroundColor: UIColor(NativeTheme.accent).withAlphaComponent(0.75)
+                .foregroundColor: UIColor(NativeTheme.accent).withAlphaComponent(0.8)
             ])
             let quoteBody = buildAttributedText(for: joined, style: .secondaryBody, customColor: .secondaryLabel, paragraphSpacing: 6, paragraphSpacingBefore: 2, headIndent: 16, firstLineHeadIndent: 6)
             let mutable = NSMutableAttributedString()
@@ -246,7 +249,7 @@ struct NativeSelectableText: UIViewRepresentable {
                 let p = NSMutableParagraphStyle()
                 p.paragraphSpacing = 6
                 p.paragraphSpacingBefore = 4
-                combined.append(NSAttributedString(string: "──────────", attributes: [
+                combined.append(NSAttributedString(string: "────────────", attributes: [
                     .font: Style.caption.baseFont,
                     .foregroundColor: UIColor.separator,
                     .paragraphStyle: p
@@ -291,7 +294,7 @@ struct NativeSelectableText: UIViewRepresentable {
     private func appendListItem(marker: String, content: String, into combined: NSMutableAttributedString, style: Style, color: UIColor) {
         let indent: CGFloat = marker.count > 2 ? 26 : 18
         let p = NSMutableParagraphStyle()
-        p.lineSpacing = 3
+        p.lineSpacing = 3.5
         p.paragraphSpacing = 5
         p.firstLineHeadIndent = 2
         p.headIndent = indent
@@ -301,7 +304,7 @@ struct NativeSelectableText: UIViewRepresentable {
         let markerBold = markerFont.fontDescriptor.withSymbolicTraits(.traitBold).map { UIFont(descriptor: $0, size: markerFont.pointSize) } ?? markerFont
         let prefix = NSAttributedString(string: marker + "\t", attributes: [
             .font: markerBold,
-            .foregroundColor: UIColor.secondaryLabel,
+            .foregroundColor: UIColor(NativeTheme.accent).withAlphaComponent(0.75),
             .paragraphStyle: p
         ])
         let body = buildAttributedText(for: content, style: style, customColor: color, paragraphSpacing: 5, paragraphSpacingBefore: 0, headIndent: indent, firstLineHeadIndent: 2, customParagraphStyle: p)
@@ -328,9 +331,9 @@ struct NativeSelectableText: UIViewRepresentable {
             paragraph = NSMutableParagraphStyle()
             switch style {
             case .monospacedCallout, .monospacedCaption, .title2, .title3, .headline:
-                paragraph.lineSpacing = 2
+                paragraph.lineSpacing = 2.5
             default:
-                paragraph.lineSpacing = 3
+                paragraph.lineSpacing = 3.5
             }
             paragraph.paragraphSpacing = paragraphSpacing
             paragraph.paragraphSpacingBefore = paragraphSpacingBefore
@@ -344,39 +347,106 @@ struct NativeSelectableText: UIViewRepresentable {
             .paragraphStyle: paragraph
         ]
 
-        guard markdown, !source.isEmpty, Self.hasInlineMarkdownSyntax(source),
-              let parsed = try? AttributedString(markdown: NativeDownloadLinks.normalizedMarkdown(source), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
+        guard markdown, !source.isEmpty, Self.hasInlineMarkdownOrLinkSyntax(source) else {
             return NSAttributedString(string: source, attributes: baseAttributes)
         }
 
-        let result = NSMutableAttributedString(string: String(parsed.characters), attributes: baseAttributes)
-        for run in parsed.runs {
-            let nsRange = NSRange(run.range, in: parsed)
-            guard nsRange.location != NSNotFound, nsRange.length > 0 else { continue }
-            var font = baseFont
-            if let intent = run.inlinePresentationIntent {
-                if intent.contains(.code) {
-                    let monoBase = UIFont.monospacedSystemFont(ofSize: max(12, baseFont.pointSize * 0.92), weight: intent.contains(.stronglyEmphasized) ? .semibold : .regular)
-                    font = monoBase
-                    result.addAttribute(.backgroundColor, value: UIColor.tertiarySystemFill, range: nsRange)
-                } else {
-                    var traits = font.fontDescriptor.symbolicTraits
-                    if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
-                    if intent.contains(.emphasized) { traits.insert(.traitItalic) }
-                    if let desc = font.fontDescriptor.withSymbolicTraits(traits) {
-                        font = UIFont(descriptor: desc, size: font.pointSize)
+        let normalized = NativeDownloadLinks.normalizedMarkdown(source)
+        let result: NSMutableAttributedString
+        if let parsed = try? AttributedString(markdown: normalized, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            result = NSMutableAttributedString(string: String(parsed.characters), attributes: baseAttributes)
+            for run in parsed.runs {
+                let nsRange = NSRange(run.range, in: parsed)
+                guard nsRange.location != NSNotFound, nsRange.length > 0,
+                      nsRange.location + nsRange.length <= result.length else { continue }
+                var font = baseFont
+                if let intent = run.inlinePresentationIntent {
+                    if intent.contains(.code) {
+                        let monoBase = UIFont.monospacedSystemFont(ofSize: max(12, baseFont.pointSize * 0.90), weight: intent.contains(.stronglyEmphasized) ? .semibold : .regular)
+                        font = monoBase
+                        result.addAttribute(.backgroundColor, value: UIColor.tertiarySystemFill, range: nsRange)
+                    } else {
+                        var traits = font.fontDescriptor.symbolicTraits
+                        if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
+                        if intent.contains(.emphasized) { traits.insert(.traitItalic) }
+                        if let desc = font.fontDescriptor.withSymbolicTraits(traits) {
+                            font = UIFont(descriptor: desc, size: font.pointSize)
+                        }
+                    }
+                    if intent.contains(.strikethrough) {
+                        result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: nsRange)
                     }
                 }
-                if intent.contains(.strikethrough) {
-                    result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: nsRange)
+                result.addAttribute(.font, value: font, range: nsRange)
+                if let link = run.link {
+                    applyLinkAttributes(url: link, range: nsRange, into: result)
                 }
             }
-            result.addAttribute(.font, value: font, range: nsRange)
-            if let link = run.link {
-                result.addAttribute(.link, value: link, range: nsRange)
+        } else {
+            result = NSMutableAttributedString(string: source, attributes: baseAttributes)
+        }
+
+        // Resilient post-pass: bind any `[label](URL)` that Foundation left as literal text
+        // (e.g., relative file paths, spaces, or nested bracket labels) and auto-link bare web URLs.
+        bindFallbackMarkdownLinks(in: result)
+        bindBareWebURLs(in: result)
+        return result
+    }
+
+    private func applyLinkAttributes(url: URL, range: NSRange, into result: NSMutableAttributedString) {
+        let linkColor = UIColor(NativeTheme.accent)
+        result.addAttributes([
+            .link: url,
+            .foregroundColor: linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .underlineColor: linkColor.withAlphaComponent(0.45)
+        ], range: range)
+    }
+
+    private func bindFallbackMarkdownLinks(in result: NSMutableAttributedString) {
+        let raw = result.string
+        guard raw.contains("[") && raw.contains("]") && raw.contains("(") else { return }
+        let fullRange = NSRange(location: 0, length: (raw as NSString).length)
+        let matches = NativeDownloadLinks.fullMarkdownLinkRegex.matches(in: raw, range: fullRange)
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 3 else { continue }
+            let wholeRange = match.range(at: 0)
+            let labelRange = match.range(at: 1)
+            let destRange = match.range(at: 2)
+            guard wholeRange.location != NSNotFound,
+                  labelRange.location != NSNotFound,
+                  destRange.location != NSNotFound,
+                  wholeRange.location + wholeRange.length <= result.length else { continue }
+            // Skip inline code spans where `[label](url)` is literal syntax documentation.
+            if result.attribute(.backgroundColor, at: wholeRange.location, effectiveRange: nil) != nil {
+                continue
+            }
+            if result.attribute(.link, at: wholeRange.location, effectiveRange: nil) != nil {
+                continue
+            }
+            let nsRaw = raw as NSString
+            let destText = nsRaw.substring(with: destRange)
+            guard let resolvedURL = NativeDownloadLinks.resolveLinkDestination(destText) else { continue }
+            let labelAttr = NSMutableAttributedString(attributedString: result.attributedSubstring(from: labelRange))
+            applyLinkAttributes(url: resolvedURL, range: NSRange(location: 0, length: labelAttr.length), into: labelAttr)
+            result.replaceCharacters(in: wholeRange, with: labelAttr)
+        }
+    }
+
+    private func bindBareWebURLs(in result: NSMutableAttributedString) {
+        let raw = result.string
+        guard raw.contains("http://") || raw.contains("https://") else { return }
+        let fullRange = NSRange(location: 0, length: (raw as NSString).length)
+        for match in NativeDownloadLinks.bareWebURLRegex.matches(in: raw, range: fullRange) {
+            let range = match.range
+            guard range.location != NSNotFound, range.length > 0, range.location + range.length <= result.length else { continue }
+            if result.attribute(.link, at: range.location, effectiveRange: nil) != nil { continue }
+            if result.attribute(.backgroundColor, at: range.location, effectiveRange: nil) != nil { continue }
+            let candidate = (raw as NSString).substring(with: range)
+            if let url = NativeDownloadLinks.url(candidate) {
+                applyLinkAttributes(url: url, range: range, into: result)
             }
         }
-        return result
     }
 
     fileprivate struct RenderKey: Equatable {
@@ -401,7 +471,9 @@ struct NativeSelectableText: UIViewRepresentable {
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
             if case .link(let url) = textItem.content {
-                return UIAction { [openURL] _ in openURL(url) }
+                return UIAction { [openURL] _ in
+                    openURL(url)
+                }
             }
             return defaultAction
         }
