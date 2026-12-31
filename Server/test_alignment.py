@@ -351,6 +351,10 @@ class AlignmentTests(unittest.TestCase):
 
             # review mode: safe in-workspace read tools auto-allow
             self.assertEqual(run_hook("view_file", {"AbsolutePath": str(self.project_a / "src.py")})["decision"], "allow")
+            self.assertEqual(run_hook("read_file", {"Path": str(self.project_a / "src.py")})["decision"], "allow")
+            self.assertEqual(run_hook("list_dir", {})["decision"], "allow")
+            self.assertEqual(run_hook("list_dir", {"DirectoryPath": str(self.project_a)})["decision"], "allow")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "Pattern": "*.py"})["decision"], "allow")
             self.assertEqual(run_hook("grep_search", {"SearchPath": str(self.project_a), "Query": "print"})["decision"], "allow")
             self.assertEqual(run_hook("connected_device_inspect", {})["decision"], "allow")
 
@@ -362,8 +366,78 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py")}, agent_mode="plan", approve=False)["decision"], "deny")
             self.assertEqual(run_hook("run_command", {"CommandLine": "echo hi"}, approve=True)["decision"], "allow")
 
-            # accept-edits mode: in-workspace writes auto-allow, run_command still asks
+            # review mode: smuggled read calls with decoy/extra/invalid path keys must route to ApprovalBridge
+            self.assertEqual(
+                run_hook("grep_search", {"AbsolutePath": str(self.project_a / "src.py"), "SearchPath": str(outside), "Query": "secret"}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("read_file", {"AbsolutePath": str(self.project_a / "src.py"), "Path": str(self.project_a / ".env")}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"AbsolutePath": str(self.project_a / "src.py"), "DirectoryPath": str(self.root)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("find_by_name", {"AbsolutePath": str(self.project_a / "src.py"), "SearchDirectory": str(self.root)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"AbsolutePath": str(self.project_a / "src.py")}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("grep_search", {"SearchPath": str(self.project_a), "RootDir": str(self.root), "Query": "print"}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("view_file", {"AbsolutePath": str(self.project_a / "src.py"), "absolutepath": str(outside)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"DirectoryPath": None}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("view_file", {"AbsolutePath": [str(self.project_a / "src.py")]}, approve=False)["decision"],
+                "deny",
+            )
+
+            # accept-edits mode: in-workspace writes and artifact writes auto-allow, smuggled writes and run_command still ask
             self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("write_file", {"Path": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("edit_file", {"Path": str(self.project_a / "src.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(
+                run_hook("write_to_file", {"TargetFile": str(self.root / "artifacts" / "plan.md"), "IsArtifact": True}, agent_mode="accept-edits")["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                run_hook("write_file", {"TargetFile": str(self.project_a / "src.py"), "Path": str(outside)}, agent_mode="accept-edits", approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("edit_file", {"TargetFile": str(self.project_a / "src.py"), "Path": str(outside)}, agent_mode="accept-edits", approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook(
+                    "write_to_file",
+                    {"TargetFile": str(self.root / "artifacts" / "plan.md"), "Path": str(outside), "IsArtifact": True},
+                    agent_mode="accept-edits",
+                    approve=False,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook(
+                    "write_file",
+                    {"TargetFile": str(self.root / "artifacts" / "plan.md"), "Path": str(outside), "IsArtifact": True},
+                    agent_mode="accept-edits",
+                    approve=False,
+                )["decision"],
+                "deny",
+            )
             self.assertEqual(run_hook("run_command", {"CommandLine": "echo hi"}, agent_mode="accept-edits", approve=False)["decision"], "deny")
 
             # strict mode: even in-workspace view_file must prompt via ApprovalBridge
