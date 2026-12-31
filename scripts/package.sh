@@ -2,12 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p dist build
-xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeNetworking.swift Sources/NativeDownloadLinks.swift Sources/NativeMediaReferences.swift Sources/NativeConversationPresentation.swift Tests/NativePresentationTests.swift -o build/presentation
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeNetworking.swift Sources/NativeDownloadLinks.swift Sources/NativeMediaReferences.swift Sources/NativeConversationPresentation.swift Sources/NativeToolPresentation.swift Tests/NativePresentationTests.swift -o build/presentation
 build/presentation
 xcrun swiftc -parse-as-library Sources/NativeScrollPolicy.swift Tests/NativeScrollPolicyTests.swift -o build/scroll
 build/scroll
 xcrun swiftc -parse-as-library Sources/AGYFilePresentation.swift Tests/AGYFilePresentationTests.swift -o build/files
 build/files
+xcrun swiftc -parse-as-library Sources/NativeLocalFileStore.swift Tests/NativeLocalFileStoreTests.swift -o build/local-files
+build/local-files
 xcrun swiftc -parse-as-library Sources/NativeMediaPreviewCache.swift Sources/NativeLocalFileStore.swift Tests/NativeMediaPreviewCacheTests.swift -o build/media-preview-cache
 build/media-preview-cache
 xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeCache.swift Tests/NativeCacheTests.swift -o build/cache

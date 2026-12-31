@@ -103,7 +103,7 @@ import Foundation
                     guard column < row.count else { return 0 }
                     return referenceEstimatedWidth(row[column])
                 }.max() ?? 0
-                return min(260, max(96, ceil(maxScore) + 24))
+                return min(260, max(92, ceil(maxScore) + 24))
             }
         }
 
@@ -197,7 +197,7 @@ import Foundation
                         uncachedWidthCount += 1
                         return NativeMarkdownTableCache.computeEstimatedWidth(row[col])
                     }.max() ?? 0
-                    return min(260, max(96, ceil(maxScore) + 24))
+                    return min(260, max(92, ceil(maxScore) + 24))
                 }
                 lastUncachedCells = slice.flatMap { row in
                     row.map { cell in

@@ -125,6 +125,7 @@ import Foundation
                    a.running != b.running || a.sections != b.sections || a.thinkingMessages != b.thinkingMessages ||
                    a.executionSections != b.executionSections || a.toolMessages != b.toolMessages ||
                    a.fileChanges != b.fileChanges || a.surfacedToolSVGs != b.surfacedToolSVGs ||
+                   a.settledSummary != b.settledSummary ||
                    a.fingerprint != b.fingerprint {
                     return false
                 }
@@ -297,6 +298,106 @@ import Foundation
         let speedup = fullRebuildElapsed / max(incrementalElapsed, 1e-9)
         print(String(format: "Benchmark (%d historical turns x %d ticks): full=%.2f ms (%.3f ms/tick), incremental=%.2f ms (%.3f ms/tick), speedup=%.1fx", historicalTurnCount, tickCount, fullMs, fullMs / Double(tickCount), incMs, incMs / Double(tickCount), speedup))
         check(incrementalElapsed < fullRebuildElapsed, "Incremental turn cache is faster than full rebuild over \(historicalTurnCount) historical turns")
+
+        let normalizedSpacedLink = NativeDownloadLinks.normalizedMarkdown("请查看 [项目文档] (https://example.com/文档 说明.pdf)")
+        check(normalizedSpacedLink == "请查看 [项目文档](https://example.com/%E6%96%87%E6%A1%A3%20%E8%AF%B4%E6%98%8E.pdf)", "Normalize whitespace between ] and ( and percent-encode Unicode URL")
+        let normalizedParenLink = NativeDownloadLinks.normalizedMarkdown("[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))")
+        check(normalizedParenLink == "[Swift](<https://en.wikipedia.org/wiki/Swift_(programming_language)>)", "Wrap URLs containing parentheses in angle brackets for CommonMark")
+        check(NativeDownloadLinks.resolveLinkDestination("www.apple.com")?.absoluteString == "https://www.apple.com", "Prepend https scheme for www destinations")
+        check(NativeDownloadLinks.resolveLinkDestination("file:///home/ubuntu/AGYApp.swift#L10-L20")?.fragment == "L10-L20", "Preserve line-range fragments in file links")
+
+        // AGY-PC aligned ToolPresentation & unified settled summary checks
+        let sameIdxMsg = AGYMessage(
+            id: "same-idx",
+            role: "assistant",
+            text: "完成",
+            tools: [AGYTool(id: "0", name: "read_file", state: "DONE", parameters: .object(["Path": .string("/workspace/A.swift")]), output: "Showing lines 1-20 of 50\nlet x = 1")],
+            steps: [AGYResponseStep(index: 0, text: "", thinking: "先检查文件 A.swift")],
+            finalText: "完成"
+        )
+        check(sameIdxMsg.presented.map(\.id) == ["same-idx-thinking-0", "same-idx-tool-0", "same-idx"], "Thinking precedes tool when sharing the same step index")
+
+        let chain = NativeToolExecutionAnalyzer.splitCommandChain(#"echo "a && b" && /usr/bin/git status -s; ls -la"#)
+        check(chain == [#"echo "a && b""#, "/usr/bin/git status -s", "ls -la"], "Split chained shell commands while respecting quotes")
+        let multiline = NativeToolExecutionAnalyzer.splitCommandChain("python3 - <<'EOF'\nprint('hi')\nEOF")
+        check(multiline.count == 1, "Preserve multiline/heredoc script as single command block")
+
+        let parsedCmd = NativeToolExecutionAnalyzer.parseCommandOutput("Command exited with code 0.\n\nCommand output:\nM Sources/AGYApp.swift\n")
+        check(parsedCmd.exitCode == 0 && parsedCmd.outputBody == "M Sources/AGYApp.swift" && !parsedCmd.isBackground, "Parse command exit code and body cleanly")
+
+        let cmdToolMsg = AGYMessage(
+            id: "cmd-test",
+            role: "assistant",
+            text: "ok",
+            tools: [AGYTool(
+                id: "1",
+                name: "run_command",
+                state: "DONE",
+                parameters: .object([
+                    "CommandLine": .string("cd /home/ubuntu/test/AGY-iPhone && /usr/bin/git status -s && git log -1"),
+                    "toolSummary": .string("检查仓库状态")
+                ]),
+                output: "Command exited with code 0.\nCommand output:\nM Sources/AGYApp.swift\nM Sources/NativeCore.swift"
+            )],
+            finalText: "ok"
+        )
+        let cmdSummary = NativeToolExecutionAnalyzer.analyzeSummary(cmdToolMsg.presented[0])
+        check(cmdSummary.category == .command && cmdSummary.headline == "检查仓库状态" && cmdSummary.subline.contains("git status -s") && cmdSummary.subline.contains("(+1)"), "Analyze command summary with leading cd stripped and chain count")
+        check(cmdSummary.outcomeBadge == "退出码 0 · 2 行" && cmdSummary.outcomeTone == .success, "Compute command outcome badge and line count")
+        let cmdDetail = NativeToolExecutionAnalyzer.analyzeDetail(cmdToolMsg.presented[0], precomputed: cmdSummary)
+        check(cmdDetail.workingDirectory == "/home/ubuntu/test/AGY-iPhone" && cmdDetail.commandSegments.count == 2 && cmdDetail.outputLineCount == 2, "Analyze full command detail with cwd and segments")
+
+        let readSummary = NativeToolExecutionAnalyzer.analyzeSummary(sameIdxMsg.presented[1])
+        check(readSummary.category == .read && readSummary.outcomeBadge == "20/50 行", "Parse Showing lines header into read outcome badge")
+        let readDetail = NativeToolExecutionAnalyzer.analyzeDetail(sameIdxMsg.presented[1], precomputed: readSummary)
+        check(readDetail.lineRangeLabel == "第 1–20 行 / 共 50 行" && readDetail.outputBody == "let x = 1", "Strip Showing lines header from read output body")
+
+        let checklistMsg = AGYMessage(
+            id: "steps-test",
+            role: "assistant",
+            text: "ok",
+            tools: [AGYTool(
+                id: "1",
+                name: "update_steps",
+                state: "DONE",
+                parameters: .object([
+                    "steps": .array([
+                        .object(["title": .string("同步分支"), "status": .string("done")]),
+                        .object(["title": .string("重构工具卡片"), "status": .string("in_progress")])
+                    ])
+                ]),
+                output: "OK"
+            )],
+            finalText: "ok"
+        )
+        let checklistSummary = NativeToolExecutionAnalyzer.analyzeSummary(checklistMsg.presented[0])
+        check(checklistSummary.category == .checklist && checklistSummary.headline == "重构工具卡片" && checklistSummary.outcomeBadge == "1/2 完成", "Analyze update_steps checklist summary")
+        let checklistDetail = NativeToolExecutionAnalyzer.analyzeDetail(checklistMsg.presented[0], precomputed: checklistSummary)
+        check(checklistDetail.checklistSteps.count == 2 && checklistDetail.checklistSteps[0].status == "done", "Parse update_steps checklist items")
+
+        let inspectMsg = AGYMessage(
+            id: "inspect-test",
+            role: "assistant",
+            text: "ok",
+            tools: [AGYTool(
+                id: "1",
+                name: "mcp_agy-connected-devices_connected_device_inspect",
+                state: "DONE",
+                parameters: .object(["toolSummary": .string("Inspect devices")]),
+                output: #"{"devices":[{"deviceID":"d1","platform":"windows","architecture":"x86_64","tools":["dotnet","powershell"],"elevated":false,"scpAvailable":true,"lastSeenAgo":2.4}]}"#
+            )],
+            finalText: "ok"
+        )
+        let inspectSummary = NativeToolExecutionAnalyzer.analyzeSummary(inspectMsg.presented[0])
+        check(inspectSummary.category == .deviceInspect && inspectSummary.outcomeBadge == "1 台在线 · Windows", "Parse connected device inspect summary")
+        let inspectDetail = NativeToolExecutionAnalyzer.analyzeDetail(inspectMsg.presented[0], precomputed: inspectSummary)
+        check(inspectDetail.devices.count == 1 && inspectDetail.devices[0].tools == ["dotnet", "powershell"] && inspectDetail.devices[0].scpAvailable, "Parse connected device inspect details")
+
+        let settledTurn = NativeConversationPresentation.turns([user] + sameIdxMsg.presented, live: nil, running: false)[0]
+        check(settledTurn.settledSummary != nil && settledTurn.settledSummary!.title.contains("读取 1 个文件") && settledTurn.settledSummary!.title.contains("1 段思考"), "Compute unified settled process summary on completed turn")
+
+        let fastCounts = NativeConversationPresentation.computeToolDiffCounts(editMsg.presented[0])
+        check(fastCounts.added == 2 && fastCounts.removed == 1, "Fast diff counter matches full diff computation")
 
         print("Passed \(checks) conversation presentation and download link checks")
     }

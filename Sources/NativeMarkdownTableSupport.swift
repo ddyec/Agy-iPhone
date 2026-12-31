@@ -145,7 +145,7 @@ final class NativeMarkdownTableCache {
                 guard column < row.count else { return 0 }
                 return estimateCellWidth(row[column])
             }.max() ?? 0
-            return min(260, max(96, ceil(maxScore) + 24))
+            return min(260, max(92, ceil(maxScore) + 24))
         }
         columnWidthsCache.setObject(MarkdownTableColumnWidthsCacheBox(widths), forKey: key)
         return widths

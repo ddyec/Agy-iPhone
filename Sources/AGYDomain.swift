@@ -127,31 +127,33 @@ struct AGYMessage: Codable, Identifiable, Equatable {
         let repeatedFinalIndex = orderedSteps.last.flatMap { step -> Int? in
             step.text.trimmingCharacters(in: .whitespacesAndNewlines) == answer.trimmingCharacters(in: .whitespacesAndNewlines) && step.index > lastTool ? step.index : nil
         }
-        var middle: [(Int, ChatMessage)] = []
+        var middle: [(order: Int, rank: Int, message: ChatMessage)] = []
         for item in guidance ?? [] {
-            middle.append((item.index, ChatMessage(id: item.id, value: .object([
+            middle.append((item.index, 1, ChatMessage(id: item.id, value: .object([
                 "role": .string("user"), "presentationKind": .string("guidance"), "content": .string(item.text)]))))
         }
         for tool in tools ?? [] {
             // Keep tool parameters raw in `details` and format pretty JSON lazily
             // only when the user expands a tool row, avoiding O(N) JSONEncoder runs per frame.
-            middle.append((Int(tool.id) ?? 0, ChatMessage(id: id + "-tool-" + tool.id, value: .object([
+            middle.append((Int(tool.id) ?? 0, 3, ChatMessage(id: id + "-tool-" + tool.id, value: .object([
                 "role": .string("toolResult"), "toolName": .string(tool.name), "toolState": .string(tool.state), "details": tool.parameters,
                 "toolOutput": .string(tool.output),
                 "isError": .bool(tool.isError ?? false), "content": .string(tool.output)]))))
         }
         for step in orderedSteps {
             if let thinking = step.thinking, !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                middle.append((step.index, ChatMessage(id: id + "-thinking-\(step.index)", value: .object([
+                middle.append((step.index, 0, ChatMessage(id: id + "-thinking-\(step.index)", value: .object([
                     "role": .string("assistant"), "presentationKind": .string("thinking"), "content": .string(thinking)]))))
             }
             guard !step.text.isEmpty, step.index != repeatedFinalIndex else { continue }
-            middle.append((step.index, ChatMessage(id: id + "-step-\(step.index)", value: .object([
+            middle.append((step.index, 2, ChatMessage(id: id + "-step-\(step.index)", value: .object([
                 "role": .string("assistant"), "presentationKind": .string("summary"), "content": .string(step.text)]))))
         }
         let process = middle.enumerated().sorted {
-            $0.element.0 == $1.element.0 ? $0.offset < $1.offset : $0.element.0 < $1.element.0
-        }.map { $0.element.1 }
+            if $0.element.order != $1.element.order { return $0.element.order < $1.element.order }
+            if $0.element.rank != $1.element.rank { return $0.element.rank < $1.element.rank }
+            return $0.offset < $1.offset
+        }.map { $0.element.message }
         guard !answer.isEmpty else { return process }
         var answerMessage = rendered
         if case .object(var fields) = answerMessage.value {
@@ -206,6 +208,18 @@ struct AGYCredentials: Codable {
 enum AGYError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
+}
+
+extension Error {
+    /// True when an async request or Swift Task was intentionally cancelled
+    /// (e.g. pull-to-refresh restart, tab/view switch, or backgrounding) and
+    /// should not surface a scary "已取消" error banner to the user.
+    var isBenignCancellation: Bool {
+        if self is CancellationError { return true }
+        if let urlError = self as? URLError, urlError.code == .cancelled { return true }
+        let nsError = self as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
 }
 
 struct AGYFileEntry: Codable, Identifiable, Equatable {
