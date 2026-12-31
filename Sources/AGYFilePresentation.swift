@@ -38,13 +38,16 @@ enum AGYFilePresentation {
         let prefix = scope == "uploads" ? "上传/" : scope == "artifacts" ? "产物/" : ""
         return prefix + relative + (directory && !relative.hasSuffix("/") ? "/" : "")
     }
+
     static func opensMention(old: String, new: String) -> Bool {
         new.hasSuffix("@") && !old.hasSuffix("@")
     }
+
     static func modifiedText(_ timestamp: Double, calendar: Calendar = .current) -> String? {
         guard timestamp.isFinite, timestamp > 0 else { return nil }
         return modifiedFormatterCache.string(from: Date(timeIntervalSince1970: timestamp), calendar: calendar)
     }
+
     static func metadataLine(directory: Bool, size: Int64, modified: Double, calendar: Calendar = .current) -> String {
         let base = directory ? "文件夹" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
         guard let mod = modifiedText(modified, calendar: calendar) else { return base }
