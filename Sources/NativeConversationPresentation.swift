@@ -8,6 +8,21 @@ enum NativeOutputMode: String, CaseIterable, Identifiable {
     }
 }
 
+struct NativeSettledProcessSummary: Equatable {
+    let title: String
+    let detail: String
+    let totalAdded: Int
+    let totalRemoved: Int
+    let editFileCount: Int
+    let readCount: Int
+    let commandCount: Int
+    let searchCount: Int
+    let otherToolCount: Int
+    let thinkingCount: Int
+    let failedCount: Int
+    let totalToolCount: Int
+}
+
 struct NativeConversationTurn: Identifiable, Equatable {
     let id: String
     var user: ChatMessage?
@@ -20,6 +35,7 @@ struct NativeConversationTurn: Identifiable, Equatable {
     var toolMessages: [ChatMessage] = []
     var fileChanges: [NativeFileDiffStat] = []
     var surfacedToolSVGs: [String] = []
+    var settledSummary: NativeSettledProcessSummary? = nil
     var fingerprint: Int = 0
 
     static func == (lhs: NativeConversationTurn, rhs: NativeConversationTurn) -> Bool {
@@ -60,6 +76,7 @@ enum NativeConversationPresentation {
         let exec = sec.filter { $0.kind != .thinking }
         let tools = exec.filter { $0.kind == .tools }.flatMap(\.messages)
         let diffs = active ? [] : fileDiffStats(from: tools)
+        let summary = (!active && !sec.isEmpty) ? summarizeSettled(sections: sec, fileChanges: diffs) : nil
         let svgs: [String]
         if active || tools.isEmpty {
             svgs = []
@@ -111,6 +128,7 @@ enum NativeConversationPresentation {
             toolMessages: tools,
             fileChanges: diffs,
             surfacedToolSVGs: svgs,
+            settledSummary: summary,
             fingerprint: hasher.finalize()
         )
     }
@@ -354,6 +372,87 @@ extension NativeConversationPresentation {
 
     private static let diffSummaryRegex = try! NSRegularExpression(pattern: #"\(\+(\d+)/-(\d+)\s+lines?\)"#)
 
+    /// Fast diff line counter without allocating NativeDiffLine arrays (for collapsed rows).
+    static func computeToolDiffCounts(_ message: ChatMessage) -> (added: Int, removed: Int) {
+        let name: String
+        let parameters: WireValue
+        if let call = message.content.first(where: { $0["type"].string == "toolCall" }) {
+            name = (call["name"].string.isEmpty ? call["toolName"].string : call["name"].string).trimmingCharacters(in: .whitespacesAndNewlines)
+            parameters = call["arguments"]
+        } else {
+            name = message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+            parameters = message.value["details"]
+        }
+
+        let isEdit = editToolNames.contains(name)
+        let isWrite = writeToolNames.contains(name)
+        guard isEdit || isWrite else { return (0, 0) }
+
+        var added = 0
+        var removed = 0
+
+        func countBlock(_ oldText: String?, _ newText: String?) {
+            let oldNormalized = (oldText ?? "").replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let newNormalized = (newText ?? "").replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let oldLines = oldNormalized.isEmpty ? [] : oldNormalized.components(separatedBy: "\n")
+            let newLines = newNormalized.isEmpty ? [] : newNormalized.components(separatedBy: "\n")
+
+            var prefix = 0
+            while prefix < oldLines.count && prefix < newLines.count && oldLines[prefix] == newLines[prefix] {
+                prefix += 1
+            }
+            var oldEnd = oldLines.count - 1
+            var newEnd = newLines.count - 1
+            while oldEnd >= prefix && newEnd >= prefix && oldLines[oldEnd] == newLines[newEnd] {
+                oldEnd -= 1
+                newEnd -= 1
+            }
+            if prefix <= oldEnd { removed += oldEnd - prefix + 1 }
+            if prefix <= newEnd { added += newEnd - prefix + 1 }
+        }
+
+        if case .object = parameters {
+            if isWrite {
+                if let content = stringCI(parameters, keys: ["Content", "CodeContent", "content", "text"]), !content.isEmpty {
+                    let normalized = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                    added += normalized.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+                }
+            } else if let editsVal = valueCI(parameters, keys: ["Edits", "ReplacementChunks", "chunks"]), case .array(let edits) = editsVal {
+                for item in edits {
+                    let t = stringCI(item, keys: ["Target", "TargetContent", "old_string", "old_text", "oldText", "search"])
+                    let r = stringCI(item, keys: ["Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace"])
+                    if t != nil || r != nil { countBlock(t, r) }
+                }
+            } else {
+                let t = stringCI(parameters, keys: ["Target", "TargetContent", "old_string", "old_text", "oldText", "search"])
+                let r = stringCI(parameters, keys: ["Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace"])
+                if t != nil || r != nil { countBlock(t, r) }
+            }
+        }
+
+        let output = message.value["toolOutput"].string
+        if added == 0 && removed == 0 && !output.isEmpty && output.contains("(+") {
+            let ns = output as NSString
+            let matches = diffSummaryRegex.matches(in: output, range: NSRange(location: 0, length: ns.length))
+            for m in matches where m.numberOfRanges >= 3 {
+                if let a = Int(ns.substring(with: m.range(at: 1))) { added += a }
+                if let r = Int(ns.substring(with: m.range(at: 2))) { removed += r }
+            }
+        }
+
+        if added == 0 && removed == 0 && !output.isEmpty {
+            output.enumerateLines { rawLine, _ in
+                if rawLine.hasPrefix("+") && !rawLine.hasPrefix("+++") {
+                    added += 1
+                } else if rawLine.hasPrefix("-") && !rawLine.hasPrefix("---") {
+                    removed += 1
+                }
+            }
+        }
+
+        return (added, removed)
+    }
+
     static func computeToolDiff(_ message: ChatMessage) -> (added: Int, removed: Int, lines: [NativeDiffLine]) {
         let name: String
         let parameters: WireValue
@@ -506,7 +605,7 @@ extension NativeConversationPresentation {
         }
     }
 
-    private static func splitTwoTonePath(_ normalizedPath: String) -> (fileName: String, directory: String) {
+    static func splitTwoTonePath(_ normalizedPath: String) -> (fileName: String, directory: String) {
         let parts = normalizedPath.split(separator: "/").map(String.init)
         guard let fileName = parts.last else { return (normalizedPath, "") }
         guard parts.count >= 2 else { return (fileName, "") }
@@ -526,6 +625,114 @@ struct NativeProcessSection: Identifiable, Equatable {
 }
 
 extension NativeConversationPresentation {
+    static func summarizeSettled(sections: [NativeProcessSection], fileChanges: [NativeFileDiffStat]) -> NativeSettledProcessSummary {
+        var thinkingCount = 0
+        var readFiles = Set<String>()
+        var readOps = 0
+        var editOps = 0
+        var commandCount = 0
+        var searchCount = 0
+        var otherToolCount = 0
+        var failedCount = 0
+        var allTools: [ChatMessage] = []
+
+        for section in sections {
+            if section.kind == .thinking {
+                thinkingCount += section.messages.count
+                continue
+            }
+            guard section.kind == .tools else { continue }
+            for message in section.messages {
+                allTools.append(message)
+                if message.value["isError"].bool || !message.value["errorMessage"].string.isEmpty {
+                    failedCount += 1
+                }
+                let name: String
+                let params: WireValue
+                if message.role == "bashExecution" {
+                    name = "bash"
+                    params = .null
+                } else if let call = message.content.first(where: { $0["type"].string == "toolCall" }) {
+                    name = (call["name"].string.isEmpty ? call["toolName"].string : call["name"].string).trimmingCharacters(in: .whitespacesAndNewlines)
+                    params = call["arguments"]
+                } else {
+                    name = message.value["toolName"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    params = message.value["details"]
+                }
+
+                switch name {
+                case "edit", "edit_file", "replace_file_content", "multi_replace_file_content",
+                     "write", "write_file", "write_to_file":
+                    editOps += 1
+                case "read", "read_file", "view_file":
+                    readOps += 1
+                    if let rawPath = stringCI(params, keys: ["Path", "TargetFile", "AbsolutePath", "path", "file_path"]) {
+                        let short = compactPath(rawPath)
+                        if !short.isEmpty { readFiles.insert(short.lowercased()) }
+                    }
+                case "bash", "run_command":
+                    commandCount += 1
+                case "grep", "grep_search", "find", "find_by_name", "list_dir",
+                     "search_web", "read_url_content":
+                    searchCount += 1
+                default:
+                    otherToolCount += 1
+                }
+            }
+        }
+
+        let totalAdded = fileChanges.reduce(0) { $0 + $1.added }
+        let totalRemoved = fileChanges.reduce(0) { $0 + $1.removed }
+        let effectiveReads = readFiles.isEmpty ? readOps : readFiles.count
+
+        var parts: [String] = []
+        if !fileChanges.isEmpty {
+            parts.append("修改 \(fileChanges.count) 个文件")
+        } else if editOps > 0 {
+            parts.append("修改文件 \(editOps) 次")
+        }
+        if effectiveReads > 0 { parts.append("读取 \(effectiveReads) 个文件") }
+        if commandCount > 0 { parts.append("执行 \(commandCount) 条命令") }
+        if searchCount > 0 { parts.append("检索 \(searchCount) 次") }
+        if otherToolCount > 0 { parts.append("调用 \(otherToolCount) 项工具") }
+        if failedCount > 0 { parts.append("\(failedCount) 项失败") }
+        if thinkingCount > 0 { parts.append("\(thinkingCount) 段思考") }
+
+        let title = parts.isEmpty ? "共 \(sections.count) 组过程" : parts.joined(separator: " · ")
+
+        let detail: String
+        if !fileChanges.isEmpty {
+            let shown = fileChanges.prefix(3).map(\.fileName)
+            let more = fileChanges.count > shown.count ? " 等 \(fileChanges.count) 个文件" : ""
+            detail = shown.joined(separator: "、") + more
+        } else if !allTools.isEmpty {
+            detail = toolGroupPreview(allTools)
+        } else if let firstThink = sections.first(where: { $0.kind == .thinking })?.messages.first {
+            let line = firstThink.text
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# *>- ")) }
+                .first { !$0.isEmpty } ?? ""
+            detail = truncate(line, 72)
+        } else {
+            detail = "点击展开完整思考与执行步骤"
+        }
+
+        return NativeSettledProcessSummary(
+            title: title,
+            detail: detail,
+            totalAdded: totalAdded,
+            totalRemoved: totalRemoved,
+            editFileCount: fileChanges.count,
+            readCount: effectiveReads,
+            commandCount: commandCount,
+            searchCount: searchCount,
+            otherToolCount: otherToolCount,
+            thinkingCount: thinkingCount,
+            failedCount: failedCount,
+            totalToolCount: allTools.count
+        )
+    }
+
     static func summaryExcerpt(_ text: String) -> String {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let paragraph = normalized.components(separatedBy: "\n\n").first ?? normalized

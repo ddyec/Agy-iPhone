@@ -28,6 +28,17 @@ struct AGYDraftAttachment: Identifiable {
 }
 
 @MainActor @Observable final class AGYStore {
+    #if DEBUG
+    @ObservationIgnored var snapshotMode = false {
+        didSet {
+            if snapshotMode && storedURL.isEmpty {
+                storedURL = "https://agy.yectech.uk"
+            }
+        }
+    }
+    @ObservationIgnored var snapshotMockListing: AGYFileListing?
+    @ObservationIgnored var snapshotMockDownloads: [URL] = []
+    #endif
     var tab = 0
     var chatPath: [String] = []
     var connected = false
@@ -126,6 +137,7 @@ struct AGYDraftAttachment: Identifiable {
     }
     var presentedMessages: [ChatMessage] { cachedPresentedMessages }
 
+
     private func rebuildPresentationCache() {
         presentationCache.update(session: selected)
     }
@@ -183,6 +195,11 @@ struct AGYDraftAttachment: Identifiable {
         }
     }
     var liveScope: String { AGYLiveActivity.scope(configurationScope) }
+    #if DEBUG
+    func setHomeConfigForSnapshot(_ config: AGYConfigurationMemory) {
+        homeConfig = config
+    }
+    #endif
     func updateLiveActivity() {
         guard connected, let selected else { liveActivity.pause(); return }
         liveActivity.update(selected, scope: liveScope, foreground: foreground, backgroundSync: backgroundID != .invalid)
@@ -195,6 +212,9 @@ struct AGYDraftAttachment: Identifiable {
         await select(id)
     }
     func restore() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let data = SecureStore.read("connection"), let c = try? JSONDecoder().decode(AGYCredentials.self, from: data) else { return }
         await connect(c)
     }
@@ -250,7 +270,12 @@ struct AGYDraftAttachment: Identifiable {
             await reload()
             if let pending { await select(pending.sessionID) }
             else if let id = selected?.id ?? liveActivity.resumeSession(scope: liveScope) { await select(id) }
-        } catch { if epoch == token { self.error = error.localizedDescription; connection = "连接失败" } }
+        } catch {
+            if epoch == token && !error.isBenignCancellation {
+                self.error = error.localizedDescription
+                connection = "连接失败"
+            }
+        }
     }
     func reload() async {
         guard let api else { return }
@@ -261,7 +286,14 @@ struct AGYDraftAttachment: Identifiable {
             sessionsGeneration &+= 1
             sessions = reply.sessions
             cache.write(sessions, key: "sessions")
-        } catch { if epoch == token { self.error = error.localizedDescription } }
+            if gatewayReady && pending == nil {
+                self.error = nil
+            }
+        } catch {
+            if epoch == token && !error.isBenignCancellation {
+                self.error = error.localizedDescription
+            }
+        }
     }
     func select(_ id: String, enterConversation: Bool = true) async {
         let switching = selected?.id != id
@@ -317,7 +349,11 @@ struct AGYDraftAttachment: Identifiable {
                 reconcilePending(s)
             }
             watch(id)
-        } catch { if token == selectionEpoch { self.error = error.localizedDescription } }
+        } catch {
+            if token == selectionEpoch && !error.isBenignCancellation {
+                self.error = error.localizedDescription
+            }
+        }
     }
     func handlePoppedToHome() {
         composer.dismissKeyboard()
@@ -401,13 +437,14 @@ struct AGYDraftAttachment: Identifiable {
     func send(delivery: String? = nil) async {
         composer.flushActiveInput()
         guard canSend, let api else { return }
-        if selected?.running == true && steeringReady && approvalMode != "legacy",
+        let effectiveApproval = selected?.approvalMode ?? approvalMode
+        if selected?.running == true && steeringReady && effectiveApproval != "legacy",
            draft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/btw") {
             await btw()
             return
         }
         let selectedDelivery = delivery ?? (selected?.running == true ? "queue" : "normal")
-        guard selectedDelivery != "steer" || (steeringReady && approvalMode != "legacy") else { error = "请先更新支持引导的网关"; return }
+        guard selectedDelivery != "steer" || (steeringReady && effectiveApproval != "legacy") else { error = "请先更新支持引导的网关"; return }
         guard selectedDelivery == "normal" || queueReady else { error = "请先更新支持排队的网关"; return }
         let textToSend = draft
         let sentReferences = references
@@ -464,7 +501,7 @@ struct AGYDraftAttachment: Identifiable {
         busy = true; let account = epoch
         defer { if epoch == account { busy = false } }
         do { try await submit(p, api: api, account: account); error = nil }
-        catch { if epoch == account { self.error = error.localizedDescription } }
+        catch { if epoch == account && !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func btw(customQuestion: String? = nil) async {
         composer.flushActiveInput()
@@ -520,7 +557,9 @@ struct AGYDraftAttachment: Identifiable {
                     if references.isEmpty { references = originalRefs }
                     saveDraft()
                 }
-                self.error = error.localizedDescription
+                if !error.isBenignCancellation {
+                    self.error = error.localizedDescription
+                }
             }
         }
     }
@@ -540,7 +579,7 @@ struct AGYDraftAttachment: Identifiable {
                 saveDraft()
             }
             watch(sid)
-        } catch { if epoch == account { self.error = error.localizedDescription } }
+        } catch { if epoch == account && !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func changeInbox(_ item: AGYInboxItem, resume: Bool) async {
         guard let api, selected?.id == item.sessionID, !busy else { return }
@@ -551,12 +590,12 @@ struct AGYDraftAttachment: Identifiable {
             let updated: AGYSession = try await api.json("sessions/\(sid)/inbox/\(item.id)", method: resume ? "PATCH" : "DELETE", body: resume ? .object(["action": .string("resume")]) : nil)
             guard epoch == account, selected?.id == sid else { return }
             selected = updated; watch(sid)
-        } catch { if epoch == account { self.error = error.localizedDescription } }
+        } catch { if epoch == account && !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func stop() async {
         guard let id = selected?.id, let api else { return }
         do { let _: AGYSession = try await api.json("sessions/\(id)/stop", method: "POST", body: .object([:])); await select(id) }
-        catch { self.error = error.localizedDescription }
+        catch { if !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func add(_ imported: ImportedAttachment, context: UUID) throws {
         guard context == attachmentContext else { return }
@@ -583,11 +622,14 @@ struct AGYDraftAttachment: Identifiable {
         }
     }
     func refreshModels() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let api, !modelsLoading else { return }
         modelsLoading = true; let account = epoch
         defer { if account == epoch { modelsLoading = false } }
         do { let result: AGYModels = try await api.json("models", query: ["refresh": "1"]); if account == epoch { models = result.models; families = result.families ?? [] } }
-        catch { if account == epoch { self.error = error.localizedDescription } }
+        catch { if account == epoch && !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func setModel(_ value: String) async {
         guard let family = families.first(where: { $0.id == value }) else { return }
@@ -609,7 +651,7 @@ struct AGYDraftAttachment: Identifiable {
             let updated: AGYSession = try await api.json("sessions/\(id)", method: "PATCH", body: .object(["baseModel": .string(base), "effort": .string(level), "mode": .string(agent), "approvalMode": .string(approval)]))
             guard account == epoch, selected?.id == id else { return }
             selected = updated; model = updated.model; mode = updated.mode; approvalMode = updated.approvalMode ?? "legacy"; rememberConfiguration(); await reload()
-        } catch { if account == epoch { self.error = error.localizedDescription } }
+        } catch { if account == epoch && !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func answer(_ request: AGYApproval, allow: Bool) async {
         guard let api, selected?.id == request.sessionID, !approvalBusy else { return }
@@ -617,24 +659,28 @@ struct AGYDraftAttachment: Identifiable {
         do {
             let updated: AGYSession = try await api.json("sessions/\(request.sessionID)/approvals/\(request.id)", method: "POST", body: .object(["decision": .string(allow ? "allow" : "deny")]))
             if selected?.id == updated.id, updated.revision >= (selected?.revision ?? 0) { selected = updated }
-        } catch { self.error = error.localizedDescription }
+        } catch { if !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func refreshLimits() async {
+        #if DEBUG
+        if snapshotMode { return }
+        #endif
         guard let api, !limitsLoading else { return }
         limitsLoading = true; limitsError = nil; let account = epoch
         defer { if account == epoch { limitsLoading = false } }
         do { let result: AGYLimits = try await api.json("limits", query: ["refresh": "1"]); if account == epoch { limits = result } }
-        catch { if account == epoch { limitsError = error.localizedDescription } }
+        catch { if account == epoch && !error.isBenignCancellation { limitsError = error.localizedDescription } }
     }
     func rename(_ s: AGYSession, name: String) async {
-        guard let api else { return }
-        do { let _: AGYSession = try await api.json("sessions/\(s.id)", method: "PATCH", body: .object(["name": .string(name)])); await reload(); if selected?.id == s.id { await select(s.id, enterConversation: !chatPath.isEmpty) } }
-        catch { self.error = error.localizedDescription }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let api else { return }
+        do { let _: AGYSession = try await api.json("sessions/\(s.id)", method: "PATCH", body: .object(["name": .string(trimmed)])); await reload(); if selected?.id == s.id { await select(s.id, enterConversation: !chatPath.isEmpty) } }
+        catch { if !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     func delete(_ s: AGYSession) async {
         guard let api else { return }
         do { let _: WireValue = try await api.json("sessions/\(s.id)", method: "DELETE"); if selected?.id == s.id { newConversation() }; await reload() }
-        catch { self.error = error.localizedDescription }
+        catch { if !error.isBenignCancellation { self.error = error.localizedDescription } }
     }
     private func cancelStreaming() {
         streamTask?.cancel()
@@ -707,7 +753,7 @@ struct AGYDraftAttachment: Identifiable {
                     failures = 0
                     if self.selected?.running != true { await self.reload(); return }
                 } catch {
-                    if Task.isCancelled { return }
+                    if Task.isCancelled || error.isBenignCancellation { return }
                     failures += 1; self.connection = "连接中断 · 正在重连"
                     if failures >= 3 { self.error = error.localizedDescription }
                 }
