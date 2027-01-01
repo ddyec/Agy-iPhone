@@ -225,7 +225,9 @@ private struct NativeExportPicker: UIViewControllerRepresentable {
 
 struct AGYLocalDownloads: View {
     @Environment(AGYStore.self) private var store
-    @State private var files: [URL] = []
+    @State private var files: [NativeLocalFileEntry] = []
+    @State private var loading = false
+    @State private var requestID = UUID()
     @State private var preview: PreviewDocument?
     @State private var issue: String?
 
@@ -259,20 +261,19 @@ struct AGYLocalDownloads: View {
 
             if !files.isEmpty {
                 Section("已下载文件") {
-                    ForEach(files, id: \.self) { file in
-                        let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                        Button { preview = PreviewDocument(url: file) } label: {
+                    ForEach(files) { file in
+                        Button { preview = PreviewDocument(url: file.url) } label: {
                             HStack(spacing: 12) {
-                                AGYFileIconBadge(name: file.lastPathComponent, isDirectory: false, size: 36)
+                                AGYFileIconBadge(name: file.name, isDirectory: false, size: 36)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(file.lastPathComponent)
+                                    Text(file.name)
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(NativeTheme.text)
                                         .lineLimit(2)
                                     Text(AGYFilePresentation.metadataLine(
                                         directory: false,
-                                        size: Int64(values?.fileSize ?? 0),
-                                        modified: values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                                        size: file.size,
+                                        modified: file.modifiedTimestamp
                                     ))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -298,7 +299,9 @@ struct AGYLocalDownloads: View {
         }
         .listStyle(.insetGrouped)
         .overlay {
-            if files.isEmpty && issue == nil {
+            if loading && files.isEmpty && issue == nil {
+                ProgressView("正在读取本机下载…")
+            } else if files.isEmpty && issue == nil {
                 ContentUnavailableView(
                     "尚无本机下载",
                     systemImage: "arrow.down.doc",
@@ -308,34 +311,45 @@ struct AGYLocalDownloads: View {
         }
         .navigationTitle("本机已下载")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { load() }
-        .task { load() }
-        .refreshable { load() }
+        .task { await load() }
+        .refreshable { await load() }
         .sheet(item: $preview) { NativeDownloadedFile(url: $0.url) }
     }
 
-    private func load() {
+    @MainActor private func load() async {
         #if DEBUG
         if store.snapshotMode && !store.snapshotMockDownloads.isEmpty {
-            files = store.snapshotMockDownloads
+            files = NativeLocalFileStore.entries(for: store.snapshotMockDownloads)
             issue = nil
+            loading = false
             return
         }
         #endif
+        let token = UUID()
+        requestID = token
+        loading = true
+        defer { if requestID == token { loading = false } }
         do {
-            files = try NativeLocalFileStore.list()
+            let loaded = try await NativeLocalFileStore.listEntriesAsync()
+            guard !Task.isCancelled, requestID == token else { return }
+            files = loaded
             issue = nil
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, requestID == token else { return }
             issue = error.localizedDescription
         }
     }
 
-    private func deleteFile(_ file: URL) {
-        do {
-            try FileManager.default.removeItem(at: file)
-            files.removeAll { $0 == file }
-        } catch {
-            issue = error.localizedDescription
+    private func deleteFile(_ file: NativeLocalFileEntry) {
+        Task {
+            do {
+                try await NativeLocalFileStore.deleteAsync(at: file.url)
+                files.removeAll { $0.id == file.id }
+            } catch {
+                issue = error.localizedDescription
+            }
         }
     }
 }
