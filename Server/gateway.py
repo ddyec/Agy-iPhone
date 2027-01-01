@@ -90,11 +90,15 @@ class Gateway:
         self.default_model = default_model
         self.print_timeout = (os.environ.get("AGY_PRINT_TIMEOUT") or "").strip() or "0"
         self.lock = threading.RLock()
+        self._db_lock = threading.RLock()
         self.revision_cond = threading.Condition(self.lock)
         self._transcript_lock = threading.Lock()
         self.processes = {}
         self.active = set()
         self.active_sessions = {}
+        self._pending_saves = {}
+        self._persisted_revisions = {}
+        self._deleted_sids = set()
         self._sse_cache = {}
         self._sse_cache_gen = {}
         self.checkpoint_interval = self.CHECKPOINT_INTERVAL
@@ -158,7 +162,7 @@ class Gateway:
         # Never resubmit an admitted prompt after a crash/restart.
         for summary in self.session_summaries():
             if summary.get("running"):
-                with self.lock:
+                with self._db_lock:
                     row = self.db.execute("SELECT data FROM sessions WHERE id=?", (summary["id"],)).fetchone()
                 if row:
                     s = json.loads(row[0])
@@ -193,30 +197,105 @@ class Gateway:
             self._sse_cache.pop(sid, None)
             self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
 
-    def _persist_locked(self, session):
-        payload = {k: v for k, v in session.items() if k != "inbox"} if "inbox" in session else session
-        self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session["id"], json.dumps(payload, ensure_ascii=False)))
-        self.db.execute(
-            "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
-            self._summary_row(payload),
-        )
-        self.db.commit()
+    @staticmethod
+    def _snapshot_session(session):
+        snap = {}
+        for k, v in session.items():
+            if k == "inbox":
+                continue
+            if k == "messages":
+                msgs = list(v)
+                if msgs:
+                    msgs[-1] = copy.deepcopy(msgs[-1])
+                snap["messages"] = msgs
+            elif k == "approvals":
+                snap["approvals"] = copy.deepcopy(v)
+            elif isinstance(v, list):
+                snap[k] = list(v)
+            elif isinstance(v, dict):
+                snap[k] = dict(v)
+            else:
+                snap[k] = v
+        return snap
 
-    def _load_session_locked(self, sid):
-        row = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
+    def _persist_locked(self, session):
+        sid = session["id"]
+        revision = session.get("revision", 0)
+        payload = {k: v for k, v in session.items() if k != "inbox"} if "inbox" in session else session
+        serialized = json.dumps(payload, ensure_ascii=False)
+        summary_row = self._summary_row(payload)
+        with self._db_lock:
+            if sid in self._deleted_sids:
+                return False
+            if revision <= self._persisted_revisions.get(sid, -1):
+                return False
+            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (sid, serialized))
+            self.db.execute(
+                "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+                summary_row,
+            )
+            self.db.commit()
+            self._persisted_revisions[sid] = revision
+            return True
+
+    def _persist_snapshot(self, snapshot, mark_dirty_on_error=False):
+        if snapshot is None:
+            return False
+        sid = snapshot["id"]
+        revision = snapshot.get("revision", 0)
+        serialized = json.dumps(snapshot, ensure_ascii=False)
+        summary_row = self._summary_row(snapshot)
+        committed = False
+        deleted = False
+        try:
+            with self._db_lock:
+                if sid in self._deleted_sids:
+                    deleted = True
+                elif revision > self._persisted_revisions.get(sid, -1):
+                    self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (sid, serialized))
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO session_summaries (id, modified, data) VALUES (?, ?, ?)",
+                        summary_row,
+                    )
+                    self.db.commit()
+                    self._persisted_revisions[sid] = revision
+                    committed = True
+        except Exception:
+            if mark_dirty_on_error:
+                with self.lock:
+                    entry = self.active_sessions.get(sid)
+                    if entry is not None:
+                        entry["dirty"] = True
+            raise
+        if not deleted:
+            with self.lock:
+                pending = self._pending_saves.get(sid)
+                if pending is not None and pending.get("revision") == revision:
+                    self._pending_saves.pop(sid, None)
+        return committed
+
+    def _load_session_from_db(self, sid):
+        with self._db_lock:
+            row = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
         if not row:
             raise Failure(404, "会话不存在")
         value = json.loads(row[0])
         value.pop("inbox", None)
         return self._normalize_session(value)
 
+    def _load_session_locked(self, sid):
+        return self._load_session_from_db(sid)
+
     def _get_live_session_locked(self, sid):
         entry = self.active_sessions.get(sid)
         if entry is not None:
             return entry["session"], True
+        pending = self._pending_saves.get(sid)
+        if pending is not None:
+            return copy.deepcopy(pending), False
         return self._load_session_locked(sid), False
 
-    def _save_locked(self, session):
+    def _stage_save_locked(self, session):
         sid = session["id"]
         session["revision"] = session.get("revision", 0) + 1
         self._session_meta[sid] = (session.get("conversationID") or "", bool(session.get("customName")))
@@ -225,7 +304,6 @@ class Gateway:
         self._urgent_revisions[sid] = session["revision"]
         self._sse_cache.pop(sid, None)
         self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
-        self._persist_locked(session)
         entry = self.active_sessions.get(sid)
         if entry is not None:
             if session.get("running"):
@@ -236,7 +314,17 @@ class Gateway:
                 entry["last_flush"] = time.monotonic()
             else:
                 self.active_sessions.pop(sid, None)
+        snapshot = self._snapshot_session(session)
+        self._pending_saves[sid] = snapshot
         self.revision_cond.notify_all()
+        return snapshot
+
+    def _save_locked(self, session):
+        snapshot = self._stage_save_locked(session)
+        self._persist_locked(snapshot)
+        pending = self._pending_saves.get(snapshot["id"])
+        if pending is not None and pending.get("revision") == snapshot.get("revision"):
+            self._pending_saves.pop(snapshot["id"], None)
 
     def _record_mutation_locked(self, session, is_active, force_flush=False):
         sid = session["id"]
@@ -248,45 +336,55 @@ class Gateway:
             self._urgent_revisions[sid] = session["revision"]
         self._sse_cache.pop(sid, None)
         self._sse_cache_gen[sid] = self._sse_cache_gen.get(sid, 0) + 1
+        snapshot = None
         if not is_active:
-            self._persist_locked(session)
+            snapshot = self._snapshot_session(session)
+            self._pending_saves[sid] = snapshot
             self.revision_cond.notify_all()
-            return
+            return snapshot
         entry = self.active_sessions[sid]
         entry["dirty"] = True
         now = time.monotonic()
         if force_flush or (now - entry["last_flush"] >= self.checkpoint_interval):
-            self._persist_locked(session)
+            snapshot = self._snapshot_session(session)
+            self._pending_saves[sid] = snapshot
             entry["dirty"] = False
             entry["last_flush"] = now
         self.revision_cond.notify_all()
+        return snapshot
 
     def _flush_active_locked(self, sid):
         entry = self.active_sessions.get(sid)
         if entry is None:
-            return
-        self._persist_locked(entry["session"])
+            return None
+        snapshot = self._snapshot_session(entry["session"])
+        self._pending_saves[sid] = snapshot
         entry["dirty"] = False
         entry["last_flush"] = time.monotonic()
+        return snapshot
 
     def save(self, session):
         with self.lock:
-            self._save_locked(session)
+            snapshot = self._stage_save_locked(session)
+        self._persist_snapshot(snapshot)
 
     def _get_summary_locked(self, sid):
         entry = self.active_sessions.get(sid)
-        if entry is not None:
-            s = entry["session"]
+        source = entry["session"] if entry is not None else self._pending_saves.get(sid)
+        if source is not None:
             value = {
                 k: list(v) if isinstance(v, list) else v
-                for k, v in s.items()
+                for k, v in source.items()
                 if k not in ("messages", "inbox")
             }
             if "approvals" in value and isinstance(value["approvals"], list):
                 value["approvals"] = [dict(a) if isinstance(a, dict) else a for a in value["approvals"]]
             self._normalize_session(value)
         else:
-            row = self.db.execute("SELECT data FROM session_summaries WHERE id=?", (sid,)).fetchone()
+            if sid in self._deleted_sids:
+                raise Failure(404, "会话不存在")
+            with self._db_lock:
+                row = self.db.execute("SELECT data FROM session_summaries WHERE id=?", (sid,)).fetchone()
             if not row:
                 raise Failure(404, "会话不存在")
             value = json.loads(row[0])
@@ -303,49 +401,93 @@ class Gateway:
 
     def get(self, sid):
         with self.lock:
-            s, is_active = self._get_live_session_locked(sid)
+            entry = self.active_sessions.get(sid)
+            if entry is not None:
+                s = entry["session"]
+                self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                self._session_revisions[sid] = s.get("revision", 0)
+                self._session_running[sid] = bool(s.get("running"))
+                value = copy.deepcopy(s)
+                value["inbox"] = self.followups.snapshot(sid)
+                return value
+            pending = self._pending_saves.get(sid)
+            if pending is not None:
+                self._session_meta[sid] = (pending.get("conversationID") or "", bool(pending.get("customName")))
+                self._session_revisions[sid] = pending.get("revision", 0)
+                self._session_running[sid] = bool(pending.get("running"))
+                value = copy.deepcopy(pending)
+                value["inbox"] = self.followups.snapshot(sid)
+                return value
+            if sid in self._deleted_sids:
+                raise Failure(404, "会话不存在")
+        s = self._load_session_from_db(sid)
+        with self.lock:
+            if sid in self._deleted_sids:
+                raise Failure(404, "会话不存在")
+            entry = self.active_sessions.get(sid)
+            if entry is not None:
+                s = copy.deepcopy(entry["session"])
+            else:
+                pending = self._pending_saves.get(sid)
+                if pending is not None:
+                    s = copy.deepcopy(pending)
             self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
             self._session_revisions[sid] = s.get("revision", 0)
             self._session_running[sid] = bool(s.get("running"))
-            value = copy.deepcopy(s) if is_active else s
-            value["inbox"] = self.followups.snapshot(sid)
-            return value
+            s["inbox"] = self.followups.snapshot(sid)
+            return s
 
     def session_cwd(self, sid):
         with self.lock:
             entry = self.active_sessions.get(sid)
             if entry is not None:
                 return entry["session"]["cwd"]
-            return self._load_session_locked(sid)["cwd"]
+            pending = self._pending_saves.get(sid)
+            if pending is not None:
+                return pending["cwd"]
+            return self._get_summary_locked(sid)["cwd"]
 
     def sessions(self):
+        with self._db_lock:
+            raw_rows = [raw for (raw,) in self.db.execute("SELECT data FROM sessions")]
+            deleted = set(self._deleted_sids)
+        by_id = {}
+        for raw in raw_rows:
+            item = json.loads(raw)
+            sid = item.get("id")
+            if sid in deleted:
+                continue
+            item.pop("inbox", None)
+            by_id[sid] = item
         with self.lock:
-            result = []
-            for (raw,) in self.db.execute("SELECT data FROM sessions"):
-                item = json.loads(raw)
-                sid = item.get("id")
-                entry = self.active_sessions.get(sid)
-                if entry is not None:
-                    item = copy.deepcopy(entry["session"])
-                else:
-                    item.pop("inbox", None)
-                result.append(item)
-            return sorted(result, key=lambda s: s["modified"], reverse=True)
+            for sid, pending in self._pending_saves.items():
+                if sid not in deleted:
+                    by_id[sid] = copy.deepcopy(pending)
+            for sid, entry in self.active_sessions.items():
+                if sid not in deleted:
+                    by_id[sid] = copy.deepcopy(entry["session"])
+        return sorted(by_id.values(), key=lambda s: s["modified"], reverse=True)
 
     def session_summaries(self):
+        with self._db_lock:
+            raw_rows = [r[0] for r in self.db.execute("SELECT data FROM session_summaries ORDER BY modified DESC")]
+            deleted = set(self._deleted_sids)
+        by_id = {}
+        for raw in raw_rows:
+            item = json.loads(raw)
+            sid = item.get("id")
+            if sid in deleted:
+                continue
+            item.pop("inbox", None)
+            by_id[sid] = item
         with self.lock:
-            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM session_summaries ORDER BY modified DESC")]
-            if not self.active_sessions:
-                return rows
-            result = []
-            for item in rows:
-                entry = self.active_sessions.get(item.get("id"))
-                if entry is not None:
-                    item = copy.deepcopy({k: v for k, v in entry["session"].items() if k not in ("messages", "inbox")})
-                else:
-                    item.pop("inbox", None)
-                result.append(item)
-            return sorted(result, key=lambda s: float(s.get("modified") or 0), reverse=True)
+            for sid, pending in self._pending_saves.items():
+                if sid not in deleted:
+                    by_id[sid] = copy.deepcopy({k: v for k, v in pending.items() if k not in ("messages", "inbox")})
+            for sid, entry in self.active_sessions.items():
+                if sid not in deleted:
+                    by_id[sid] = copy.deepcopy({k: v for k, v in entry["session"].items() if k not in ("messages", "inbox")})
+        return sorted(by_id.values(), key=lambda s: float(s.get("modified") or 0), reverse=True)
 
     def _private_dirs(self):
         dirs = [self.directory.resolve()]
@@ -669,7 +811,7 @@ class Gateway:
         return {k: a[k] for k in ("id", "name", "mime", "size", "path")}
 
     def attachment(self, sid, aid):
-        with self.lock:
+        with self._db_lock:
             row = self.db.execute("SELECT data FROM attachments WHERE id=? AND session=?", (aid, sid)).fetchone()
         if not row:
             raise Failure(400, "附件不属于此会话或已失效")
@@ -714,7 +856,7 @@ class Gateway:
                     output.write(chunk); digest.update(chunk); left -= len(chunk)
             a = {"id": aid, "name": name, "mime": mime, "size": size,
                  "path": str(cwd / ".agy-uploads" / sid / filename), "sha256": digest.hexdigest()}
-            with self.lock:
+            with self._db_lock:
                 self.db.execute("INSERT INTO attachments VALUES (?,?,?)", (aid, sid, json.dumps(a, ensure_ascii=False)))
                 self.db.commit()
             return self.attachment_info(a)
@@ -777,10 +919,13 @@ class Gateway:
 
     def approvals_changed(self, sid, records):
         with self.lock:
-            try: s, _ = self._get_live_session_locked(sid)
-            except Failure: return
+            try:
+                s, _ = self._get_live_session_locked(sid)
+            except Failure:
+                return
             s["approvals"] = records
-            self._save_locked(s)
+            snapshot = self._stage_save_locked(s)
+        self._persist_snapshot(snapshot)
 
     def answer_approval(self, sid, rid, decision):
         if not self.review: raise Failure(503, "审批后端未启用")
@@ -812,7 +957,8 @@ class Gateway:
             digest = hashlib.sha256((digest + json.dumps(file_references, ensure_ascii=False)).encode()).hexdigest()
         for _ in range(2):
             with self.lock:
-                prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
+                with self._db_lock:
+                    prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
                 if prior:
                     if prior != (sid, digest):
                         raise Failure(409, "请求编号已用于另一条消息")
@@ -844,26 +990,35 @@ class Gateway:
             if attached or referenced:
                 cli_prompt = (prompt or "请查看这些引用的文件或文件夹。") + "\n\nReferenced files and directories (full paths identify the selected context; use reading tools as needed; directory references refer to the whole folder, not a preloaded archive):\n" + references
             with self.lock:
-                prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
-                if prior:
-                    if prior != (sid, digest):
-                        raise Failure(409, "请求编号已用于另一条消息")
+                prior_hit = False
+                cwd_changed = False
+                with self._db_lock:
+                    prior = self.db.execute("SELECT session,digest FROM requests WHERE id=?", (rid,)).fetchone()
+                    if prior:
+                        if prior != (sid, digest):
+                            raise Failure(409, "请求编号已用于另一条消息")
+                        prior_hit = True
+                    else:
+                        s, _ = self._get_live_session_locked(sid)
+                        if s["running"] or sid in self.active or any(v["status"] == "dispatching" and v["id"] != rid for v in self.followups.items(sid)):
+                            raise Failure(409, "任务仍在运行")
+                        if s["cwd"] != cwd:
+                            cwd_changed = True
+                        else:
+                            s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
+                            s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
+                            if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
+                                s["name"] = self._derive_fallback_title(prompt, attached + referenced)
+                            self._apply_conversation_title(s, title)
+                            s["running"], s["error"], s["modified"] = True, "", time.time()
+                            # One transaction admits the user message, its deduplication key, and any dispatching followup transition.
+                            self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
+                            self.followups.mark_running_locked(sid, rid)
+                            self._save_locked(s)
+                if prior_hit:
                     return self.get(sid)
-                s, _ = self._get_live_session_locked(sid)
-                if s["running"] or sid in self.active or any(v["status"] == "dispatching" and v["id"] != rid for v in self.followups.items(sid)):
-                    raise Failure(409, "任务仍在运行")
-                if s["cwd"] != cwd:
+                if cwd_changed:
                     continue
-                s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
-                s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
-                if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
-                    s["name"] = self._derive_fallback_title(prompt, attached + referenced)
-                self._apply_conversation_title(s, title)
-                s["running"], s["error"], s["modified"] = True, "", time.time()
-                # One transaction admits the user message, its deduplication key, and any dispatching followup transition.
-                self.db.execute("INSERT INTO requests VALUES (?,?,?)", (rid, sid, digest))
-                self.followups.mark_running_locked(sid, rid)
-                self._save_locked(s)
                 live_s = {k: v for k, v in s.items() if k != "inbox"}
                 self.active_sessions[sid] = {"session": live_s, "dirty": False, "last_flush": time.monotonic()}
                 self.active.add(sid)
@@ -1238,8 +1393,10 @@ class Gateway:
         return self._apply_conversation_title(s, title)
 
     def refresh_live_transcript(self, sid, since_revision=None):
+        loaded_from_cache = False
         with self.lock:
             entry = self.active_sessions.get(sid)
+            pending = None if entry is not None else self._pending_saves.get(sid)
             if entry is not None:
                 s = entry["session"]
                 rev = s.get("revision", 0)
@@ -1257,42 +1414,60 @@ class Gateway:
                 custom_name = bool(s.get("customName"))
                 current_name = s.get("name") or ""
                 has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
-            else:
-                if (
-                    since_revision is not None
-                    and self._session_revisions.get(sid) == since_revision
-                    and self._session_running.get(sid) is False
-                ):
-                    return None
-                if since_revision is not None:
-                    summary = self._get_summary_locked(sid)
-                    rev = summary.get("revision", 0)
-                    running = bool(summary.get("running"))
-                    if not running:
-                        if rev == since_revision:
-                            return None
-                        s = self._load_session_locked(sid)
-                        s["inbox"] = self.followups.snapshot(sid)
-                        return s
-                    cid = summary.get("conversationID") or ""
-                    custom_name = bool(summary.get("customName"))
-                    current_name = summary.get("name") or ""
-                    has_assistant = True
-                else:
+                loaded_from_cache = True
+            elif pending is not None:
+                rev = pending.get("revision", 0)
+                running = bool(pending.get("running"))
+                self._session_meta[sid] = (pending.get("conversationID") or "", bool(pending.get("customName")))
+                self._session_revisions[sid] = rev
+                self._session_running[sid] = running
+                if not running:
+                    if since_revision is not None and rev == since_revision:
+                        return None
+                    value = copy.deepcopy(pending)
+                    value["inbox"] = self.followups.snapshot(sid)
+                    return value
+                cid = pending.get("conversationID") or ""
+                custom_name = bool(pending.get("customName"))
+                current_name = pending.get("name") or ""
+                has_assistant = bool(pending.get("messages") and pending["messages"][-1].get("role") == "assistant")
+                loaded_from_cache = True
+            elif (
+                since_revision is not None
+                and self._session_revisions.get(sid) == since_revision
+                and self._session_running.get(sid) is False
+                and sid not in self._deleted_sids
+            ):
+                return None
+            elif since_revision is not None:
+                summary = self._get_summary_locked(sid)
+                rev = summary.get("revision", 0)
+                running = bool(summary.get("running"))
+                if not running:
+                    if rev == since_revision:
+                        return None
                     s = self._load_session_locked(sid)
-                    self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
-                    self._session_revisions[sid] = s.get("revision", 0)
-                    self._session_running[sid] = bool(s.get("running"))
-                    if not s.get("running"):
-                        s["inbox"] = self.followups.snapshot(sid)
-                        return s
-                    cid = s.get("conversationID") or ""
-                    custom_name = bool(s.get("customName"))
-                    current_name = s.get("name") or ""
-                    has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+                    s["inbox"] = self.followups.snapshot(sid)
+                    return s
+                cid = summary.get("conversationID") or ""
+                custom_name = bool(summary.get("customName"))
+                current_name = summary.get("name") or ""
+                has_assistant = True
+                loaded_from_cache = True
+        if not loaded_from_cache:
+            loaded = self.get(sid)
+            if not loaded.get("running"):
+                return loaded
+            cid = loaded.get("conversationID") or ""
+            custom_name = bool(loaded.get("customName"))
+            current_name = loaded.get("name") or ""
+            has_assistant = bool(loaded.get("messages") and loaded["messages"][-1].get("role") == "assistant")
         prepared = self._prepare_transcript_sync(sid, cid) if (cid and has_assistant) else None
         title = self._resolve_conversation_title(cid) if (cid and not custom_name) else ""
         needs_fallback = (not custom_name and current_name in ("", "新会话"))
+        snapshot = None
+        mark_dirty = False
+        result = None
         with self.lock:
             entry = self.active_sessions.get(sid)
             if entry is not None:
@@ -1301,47 +1476,55 @@ class Gateway:
                     t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
                     c_changed = self._apply_conversation_title(s, title)
                     if t_changed or c_changed:
-                        self._record_mutation_locked(s, True, force_flush=False)
+                        snapshot = self._record_mutation_locked(s, True, force_flush=False)
+                        mark_dirty = True
                 rev = s.get("revision", 0)
                 self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
                 self._session_revisions[sid] = rev
                 self._session_running[sid] = bool(s.get("running"))
-                if since_revision is not None and rev == since_revision:
-                    return None
-                value = copy.deepcopy(s)
-                value["inbox"] = self.followups.snapshot(sid)
-                return value
-            if since_revision is not None:
-                summary = self._get_summary_locked(sid)
-                live_running = bool(summary.get("running"))
-                live_custom_name = bool(summary.get("customName"))
-                live_name = summary.get("name") or ""
-                title_may_apply = bool(
-                    self.profile_home
-                    and summary.get("conversationID")
-                    and not live_custom_name
-                    and ((title and live_name != title[:120]) or live_name in ("", "新会话"))
-                )
-                if not live_running or (prepared is None and not title_may_apply):
-                    if summary.get("revision", 0) == since_revision:
-                        return None
-                    s = self._load_session_locked(sid)
-                    s["inbox"] = self.followups.snapshot(sid)
-                    return s
-            s = self._load_session_locked(sid)
-            if s.get("running") and (prepared is not None or title or needs_fallback):
-                t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
-                c_changed = self._apply_conversation_title(s, title)
-                if t_changed or c_changed:
-                    self._record_mutation_locked(s, False, force_flush=True)
-            rev = s.get("revision", 0)
-            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
-            self._session_revisions[sid] = rev
-            self._session_running[sid] = bool(s.get("running"))
-            if since_revision is not None and rev == since_revision:
-                return None
-            s["inbox"] = self.followups.snapshot(sid)
-            return s
+                if since_revision is None or rev != since_revision:
+                    value = copy.deepcopy(s)
+                    value["inbox"] = self.followups.snapshot(sid)
+                    result = value
+            else:
+                skip_full_load = False
+                if since_revision is not None:
+                    summary = self._get_summary_locked(sid)
+                    live_running = bool(summary.get("running"))
+                    live_custom_name = bool(summary.get("customName"))
+                    live_name = summary.get("name") or ""
+                    title_may_apply = bool(
+                        self.profile_home
+                        and summary.get("conversationID")
+                        and not live_custom_name
+                        and ((title and live_name != title[:120]) or live_name in ("", "新会话"))
+                    )
+                    if not live_running or (prepared is None and not title_may_apply):
+                        if summary.get("revision", 0) == since_revision:
+                            skip_full_load = True
+                            result = None
+                        else:
+                            s, _ = self._get_live_session_locked(sid)
+                            s["inbox"] = self.followups.snapshot(sid)
+                            skip_full_load = True
+                            result = s
+                if not skip_full_load:
+                    s, _ = self._get_live_session_locked(sid)
+                    if s.get("running") and (prepared is not None or title or needs_fallback):
+                        t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
+                        c_changed = self._apply_conversation_title(s, title)
+                        if t_changed or c_changed:
+                            snapshot = self._record_mutation_locked(s, False, force_flush=True)
+                    rev = s.get("revision", 0)
+                    self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                    self._session_revisions[sid] = rev
+                    self._session_running[sid] = bool(s.get("running"))
+                    if since_revision is None or rev != since_revision:
+                        s["inbox"] = self.followups.snapshot(sid)
+                        result = s
+        if snapshot is not None:
+            self._persist_snapshot(snapshot, mark_dirty_on_error=mark_dirty)
+        return result
 
     def _sse_snapshot_locked(self, s, sid, is_active):
         if not is_active:
@@ -1360,45 +1543,76 @@ class Gateway:
         return snapshot
 
     def sse_state(self, sid, last_revision=-1):
+        loaded_from_cache = False
         with self.lock:
-            s, is_active = self._get_live_session_locked(sid)
-            self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
-            self._session_revisions[sid] = s.get("revision", 0)
-            running = bool(s.get("running"))
-            self._session_running[sid] = running
-            cid = s.get("conversationID") or ""
-            custom_name = bool(s.get("customName"))
-            current_name = s.get("name") or ""
-            has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+            entry = self.active_sessions.get(sid)
+            pending = None if entry is not None else self._pending_saves.get(sid)
+            if entry is not None:
+                s = entry["session"]
+                self._session_meta[sid] = (s.get("conversationID") or "", bool(s.get("customName")))
+                self._session_revisions[sid] = s.get("revision", 0)
+                running = bool(s.get("running"))
+                self._session_running[sid] = running
+                cid = s.get("conversationID") or ""
+                custom_name = bool(s.get("customName"))
+                current_name = s.get("name") or ""
+                has_assistant = bool(s.get("messages") and s["messages"][-1].get("role") == "assistant")
+                loaded_from_cache = True
+            elif pending is not None:
+                self._session_meta[sid] = (pending.get("conversationID") or "", bool(pending.get("customName")))
+                self._session_revisions[sid] = pending.get("revision", 0)
+                running = bool(pending.get("running"))
+                self._session_running[sid] = running
+                cid = pending.get("conversationID") or ""
+                custom_name = bool(pending.get("customName"))
+                current_name = pending.get("name") or ""
+                has_assistant = bool(pending.get("messages") and pending["messages"][-1].get("role") == "assistant")
+                loaded_from_cache = True
+        if not loaded_from_cache:
+            loaded = self.get(sid)
+            running = bool(loaded.get("running"))
+            cid = loaded.get("conversationID") or ""
+            custom_name = bool(loaded.get("customName"))
+            current_name = loaded.get("name") or ""
+            has_assistant = bool(loaded.get("messages") and loaded["messages"][-1].get("role") == "assistant")
         prepared = self._prepare_transcript_sync(sid, cid) if (running and cid and has_assistant) else None
         title = self._resolve_conversation_title(cid) if (running and cid and not custom_name) else ""
         needs_fallback = (running and not custom_name and current_name in ("", "新会话"))
+        persist_snapshot = None
+        mark_dirty = False
+        sse_snapshot = None
+        cache_gen = 0
+        payload = None
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
             if s.get("running") and (prepared is not None or title or needs_fallback):
                 t_changed = self._apply_transcript_sync(s, prepared) if prepared is not None else False
                 c_changed = self._apply_conversation_title(s, title)
                 if t_changed or c_changed:
-                    self._record_mutation_locked(s, is_active, force_flush=not is_active)
+                    persist_snapshot = self._record_mutation_locked(s, is_active, force_flush=not is_active)
+                    mark_dirty = is_active
             rev = s.get("revision", 0)
             running = bool(s.get("running"))
             self._session_revisions[sid] = rev
             self._session_running[sid] = running
-            if rev == last_revision:
-                return rev, running, None
-            cached = self._sse_cache.get(sid)
-            if cached is not None and cached[0] == rev:
-                return rev, running, cached[1]
-            cache_gen = self._sse_cache_gen.get(sid, 0)
-            snapshot = self._sse_snapshot_locked(s, sid, is_active)
-        payload = ("data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n").encode()
-        with self.lock:
-            if self._session_revisions.get(sid) == rev and self._sse_cache_gen.get(sid, 0) == cache_gen:
+            if rev != last_revision:
                 cached = self._sse_cache.get(sid)
                 if cached is not None and cached[0] == rev:
                     payload = cached[1]
                 else:
-                    self._sse_cache[sid] = (rev, payload)
+                    cache_gen = self._sse_cache_gen.get(sid, 0)
+                    sse_snapshot = self._sse_snapshot_locked(s, sid, is_active)
+        if persist_snapshot is not None:
+            self._persist_snapshot(persist_snapshot, mark_dirty_on_error=mark_dirty)
+        if sse_snapshot is not None:
+            payload = ("data: " + json.dumps(sse_snapshot, ensure_ascii=False) + "\n\n").encode()
+            with self.lock:
+                if self._session_revisions.get(sid) == rev and self._sse_cache_gen.get(sid, 0) == cache_gen:
+                    cached = self._sse_cache.get(sid)
+                    if cached is not None and cached[0] == rev:
+                        payload = cached[1]
+                    else:
+                        self._sse_cache[sid] = (rev, payload)
         return rev, running, payload
 
     def ingest(self, sid, event):
@@ -1480,7 +1694,10 @@ class Gateway:
                 s["error"] = result.get("error", "")
                 if result.get("status") != "SUCCESS" and not s["error"]:
                     s["error"] = "AGY 结束状态：" + str(result.get("status", "未知"))
-            self._record_mutation_locked(s, is_active, force_flush=(kind == "result"))
+            snapshot = self._record_mutation_locked(s, is_active, force_flush=(kind == "result"))
+            mark_dirty = is_active and kind != "result"
+        if snapshot is not None:
+            self._persist_snapshot(snapshot, mark_dirty_on_error=mark_dirty)
 
     def run(self, sid, prompt):
         process, terminal, failure, run_token = None, False, "", None
@@ -1603,12 +1820,13 @@ class Gateway:
                     s["error"] = "任务已停止；已执行的操作不会自动撤销。"
                 elif failure:
                     s["error"] = failure
-                self._save_locked(s)
+                snapshot = self._stage_save_locked(s)
                 self.active_sessions.pop(sid, None)
                 self.processes.pop(sid, None)
                 self.active.discard(sid)
                 self.stopping.discard(sid)
                 successful = not bool(s.get("error"))
+            self._persist_snapshot(snapshot)
             self.followups.finished(sid, successful)
 
     @staticmethod
@@ -1623,13 +1841,16 @@ class Gateway:
             pass
 
     def stop(self, sid):
+        snapshot = None
         with self.lock:
             s, is_active = self._get_live_session_locked(sid)
             if s["running"]:
                 self.stopping.add(sid)
             if is_active:
-                self._flush_active_locked(sid)
+                snapshot = self._flush_active_locked(sid)
             process = self.processes.get(sid)
+        if snapshot is not None:
+            self._persist_snapshot(snapshot, mark_dirty_on_error=True)
         self.hybrid.cancel(sid)
         if self.review: self.review.cancel(sid)
         if process:
@@ -1643,8 +1864,9 @@ class Gateway:
             s, _ = self._get_live_session_locked(sid)
             s["name"] = name.strip()
             s["customName"] = True
-            self._save_locked(s)
-            return self.get(sid)
+            snapshot = self._stage_save_locked(s)
+        self._persist_snapshot(snapshot)
+        return self.get(sid)
 
     def set_model(self, sid, model):
         return self.configure(sid, {"model": model})
@@ -1675,8 +1897,9 @@ class Gateway:
             s["model"] = model
             s.update(baseModel=base, effort=effort, mode=mode, approvalMode=permission,
                      additionalDirs=additional_dirs, sandbox=sandbox, agent=agent)
-            self.save(s)
-            return self.get(sid)
+            snapshot = self._stage_save_locked(s)
+        self._persist_snapshot(snapshot)
+        return self.get(sid)
 
     def file_root(self, sid=None, scope="workspace", cwd=None, session=None):
         if session is None and sid:
@@ -1711,7 +1934,7 @@ class Gateway:
                 fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd); descriptors.append(fd)
             names = {}
             if scope == "uploads":
-                with self.lock:
+                with self._db_lock:
                     names = {a["path"]: a["name"] for (raw,) in self.db.execute("SELECT data FROM attachments WHERE session=?", (sid,)) for a in [json.loads(raw)]}
             entries = []
             with os.scandir(fd) as iterator:
@@ -1992,10 +2215,14 @@ class Gateway:
         with self.lock:
             if self.get_summary(sid)["running"] or sid in self.active:
                 raise Failure(409, "请先停止任务")
-            self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
-            self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
-            self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
-            self.db.commit()
+            with self._db_lock:
+                self._deleted_sids.add(sid)
+                self._persisted_revisions.pop(sid, None)
+                self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
+                self.db.execute("DELETE FROM session_summaries WHERE id=?", (sid,))
+                self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                self.db.commit()
+            self._pending_saves.pop(sid, None)
             self.followups.invalidate(sid)
             self._sse_cache.pop(sid, None)
             self._sse_cache_gen.pop(sid, None)
