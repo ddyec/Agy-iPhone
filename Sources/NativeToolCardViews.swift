@@ -46,11 +46,13 @@ private enum NativeToolPalette {
 struct NativeToolGroupView: View {
     let section: NativeProcessSection
     let defaultExpanded: Bool
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
     @State private var expanded: Bool
 
-    init(section: NativeProcessSection, defaultExpanded: Bool = false) {
+    init(section: NativeProcessSection, defaultExpanded: Bool = false, toolDiffCounts: [String: NativeDiffCounts] = [:]) {
         self.section = section
         self.defaultExpanded = defaultExpanded
+        self.toolDiffCounts = toolDiffCounts
         _expanded = State(initialValue: defaultExpanded)
     }
 
@@ -149,7 +151,7 @@ struct NativeToolGroupView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(section.messages) { message in
-                            NativeToolActionRow(message: message).equatable()
+                            NativeToolActionRow(message: message, precomputedCounts: toolDiffCounts[message.id]).equatable()
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -164,11 +166,13 @@ struct NativeToolGroupView: View {
 
 struct NativeToolActionRow: View, Equatable {
     let message: ChatMessage
+    var precomputedCounts: NativeDiffCounts? = nil
     @State private var showDetail = false
     @State private var inspectedDiff: NativeFileDiffStat?
 
     static func == (lhs: NativeToolActionRow, rhs: NativeToolActionRow) -> Bool {
         lhs.message.id == rhs.message.id
+            && lhs.precomputedCounts == rhs.precomputedCounts
             && lhs.message.value["toolState"].string == rhs.message.value["toolState"].string
             && lhs.message.value["isError"].bool == rhs.message.value["isError"].bool
             && lhs.message.value["toolOutput"].string.utf8.count == rhs.message.value["toolOutput"].string.utf8.count
@@ -176,7 +180,7 @@ struct NativeToolActionRow: View, Equatable {
     }
 
     var body: some View {
-        let summary = NativeToolExecutionAnalyzer.analyzeSummary(message)
+        let summary = NativeToolExecutionAnalyzer.analyzeSummary(message, precomputedDiffCounts: precomputedCounts)
         let accent = NativeToolPalette.accent(for: summary.category, failed: summary.failed)
         let isMonoHeadline = ((summary.category == .command || summary.category == .deviceBuild) && summary.subline.isEmpty)
             || summary.category == .read

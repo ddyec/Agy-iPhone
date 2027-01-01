@@ -76,7 +76,8 @@ private struct NativeTurnTimeline: View, Equatable {
                 sections: sections,
                 isRunning: turn.running,
                 expandAllThinking: true,
-                maxInlineSections: 0
+                maxInlineSections: 0,
+                toolDiffCounts: turn.toolDiffCounts
             )
         }
         if let final = turn.conclusion {
@@ -96,7 +97,8 @@ private struct NativeTurnTimeline: View, Equatable {
                     sections: sections,
                     isRunning: true,
                     expandAllThinking: false,
-                    maxInlineSections: 18
+                    maxInlineSections: 18,
+                    toolDiffCounts: turn.toolDiffCounts
                 )
             }
             runningStatusPill(text: runningStatusLabel)
@@ -105,6 +107,7 @@ private struct NativeTurnTimeline: View, Equatable {
                 NativeSettledProcessBar(
                     summary: settledSummary,
                     sections: sections,
+                    toolDiffCounts: turn.toolDiffCounts,
                     expanded: $processExpanded
                 )
             }
@@ -117,7 +120,8 @@ private struct NativeTurnTimeline: View, Equatable {
                 sections: sections,
                 isRunning: false,
                 expandAllThinking: false,
-                maxInlineSections: 14
+                maxInlineSections: 14,
+                toolDiffCounts: turn.toolDiffCounts
             )
             if !surfacedToolSVGs.isEmpty {
                 ForEach(surfacedToolSVGs, id: \.self) { svg in
@@ -158,6 +162,7 @@ private struct NativeTurnTimeline: View, Equatable {
                 NativeSettledProcessBar(
                     summary: settledSummary,
                     sections: sections,
+                    toolDiffCounts: turn.toolDiffCounts,
                     expanded: $processExpanded
                 )
             }
@@ -207,6 +212,7 @@ private struct NativeTurnTimeline: View, Equatable {
 private struct NativeSettledProcessBar: View {
     let summary: NativeSettledProcessSummary
     let sections: [NativeProcessSection]
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
     @Binding var expanded: Bool
 
     private var hasError: Bool { summary.failedCount > 0 }
@@ -283,7 +289,8 @@ private struct NativeSettledProcessBar: View {
                     sections: sections,
                     isRunning: false,
                     expandAllThinking: false,
-                    maxInlineSections: 0
+                    maxInlineSections: 0,
+                    toolDiffCounts: toolDiffCounts
                 )
                 .padding(.leading, 4)
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -299,6 +306,7 @@ private struct NativeTimelineSectionsView: View {
     let isRunning: Bool
     let expandAllThinking: Bool
     let maxInlineSections: Int
+    var toolDiffCounts: [String: NativeDiffCounts] = [:]
 
     @State private var showEarly = false
 
@@ -380,7 +388,7 @@ private struct NativeTimelineSectionsView: View {
                     .id(message.id + (isRunning ? "-live" : "-done"))
             }
         case .tools:
-            NativeToolGroupView(section: section, defaultExpanded: defaultExpandTools)
+            NativeToolGroupView(section: section, defaultExpanded: defaultExpandTools, toolDiffCounts: toolDiffCounts)
                 .id(section.id + (isRunning ? "-live" : "-done"))
         }
     }

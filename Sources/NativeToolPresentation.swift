@@ -186,7 +186,7 @@ enum NativeToolExecutionAnalyzer {
     // MARK: - Public Analysis Entry Points
 
     /// Fast, lightweight summary for collapsed tool rows.
-    static func analyzeSummary(_ message: ChatMessage) -> NativeToolRowSummary {
+    static func analyzeSummary(_ message: ChatMessage, precomputedDiffCounts: NativeDiffCounts? = nil) -> NativeToolRowSummary {
         let extracted = extractPayload(message)
         let brief = NativeConversationPresentation.toolBrief(name: extracted.name, parameters: extracted.parameters)
         let category = classify(extracted.name)
@@ -201,7 +201,7 @@ enum NativeToolExecutionAnalyzer {
         case .read:
             return buildReadSummary(extracted, brief: brief)
         case .edit:
-            let counts = NativeConversationPresentation.computeToolDiffCounts(message)
+            let counts = precomputedDiffCounts ?? NativeConversationPresentation.computeToolDiffCounts(message)
             return buildEditSummary(extracted, brief: brief, added: counts.added, removed: counts.removed)
         case .search:
             return buildSearchSummary(extracted, brief: brief)
