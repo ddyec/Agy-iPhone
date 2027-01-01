@@ -7,15 +7,29 @@ import socket
 import sys
 
 SENSITIVE_SEGMENTS = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents"}
-READ_ONLY_WORKSPACE_TOOLS = {"view_file", "read_file", "list_dir", "find_by_name", "grep_search"}
-WORKSPACE_DIR_TOOLS = {"list_dir", "find_by_name", "grep_search"}
-WRITE_WORKSPACE_TOOLS = {
-    "write_to_file",
-    "write_file",
-    "replace_file_content",
-    "edit_file",
-    "multi_replace_file_content",
+READ_TOOL_PATH_KEYS = {
+    "view_file": ("AbsolutePath",),
+    "read_file": ("Path",),
+    "list_dir": ("DirectoryPath",),
+    "find_by_name": ("SearchDirectory",),
+    "grep_search": ("SearchPath",),
 }
+READ_ONLY_WORKSPACE_TOOLS = set(READ_TOOL_PATH_KEYS)
+WORKSPACE_DIR_TOOLS = {"list_dir", "find_by_name", "grep_search"}
+WRITE_TOOL_PATH_KEYS = {
+    "write_to_file": ("TargetFile",),
+    "replace_file_content": ("TargetFile",),
+    "multi_replace_file_content": ("TargetFile",),
+    "write_file": ("Path",),
+    "edit_file": ("Path",),
+}
+WRITE_WORKSPACE_TOOLS = set(WRITE_TOOL_PATH_KEYS)
+KNOWN_PATH_KEYS = {
+    key.lower()
+    for keys in (*READ_TOOL_PATH_KEYS.values(), *WRITE_TOOL_PATH_KEYS.values())
+    for key in keys
+}
+PATH_KEY_TOKENS = ("path", "file", "dir", "root")
 
 
 def _match_root(candidate: Path, resolved_roots: list[Path]):
@@ -90,12 +104,44 @@ def _is_safe_workspace_path(raw_path, roots, default_cwd=""):
     return True
 
 
+def _is_path_like_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in KNOWN_PATH_KEYS or any(token in lowered for token in PATH_KEY_TOKENS)
+
+
+def _extract_tool_target(
+    args: dict,
+    expected_keys: tuple[str, ...],
+    default_cwd: str = "",
+    allow_default_cwd: bool = False,
+):
+    matched_values = []
+    for key, value in args.items():
+        if not isinstance(key, str):
+            return None
+        if _is_path_like_key(key):
+            if key not in expected_keys or not isinstance(value, str):
+                return None
+            matched_values.append(value)
+    if not matched_values:
+        return default_cwd if allow_default_cwd else None
+    if len(matched_values) != 1:
+        return None
+    return matched_values[0]
+
+
 def _is_auto_allowed_non_strict(payload: dict, agent_mode: str) -> tuple[bool, str]:
     tool = payload.get("toolCall") if isinstance(payload, dict) else {}
     if not isinstance(tool, dict):
         return False, ""
     name = tool.get("name") or ""
-    args = tool.get("args") if isinstance(tool.get("args"), dict) else {}
+    raw_args = tool.get("args")
+    if raw_args is None:
+        args = {}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        return False, ""
     cwd = payload.get("cwd") or ""
     workspace_paths = payload.get("workspacePaths")
     if not isinstance(workspace_paths, list) or not workspace_paths:
@@ -110,20 +156,24 @@ def _is_auto_allowed_non_strict(payload: dict, agent_mode: str) -> tuple[bool, s
     if name == "connected_device_inspect" or name.endswith(":connected_device_inspect") or name.endswith("/connected_device_inspect"):
         return True, "Read-only connected device inspection allowed."
 
-    if name in READ_ONLY_WORKSPACE_TOOLS:
-        target = args.get("AbsolutePath") or args.get("Path") or args.get("DirectoryPath") or args.get("SearchDirectory") or args.get("SearchPath")
-        if not target and name in WORKSPACE_DIR_TOOLS:
-            target = cwd
-        if _is_safe_workspace_path(target, workspace_paths, cwd):
+    if name in READ_TOOL_PATH_KEYS:
+        target = _extract_tool_target(
+            args,
+            READ_TOOL_PATH_KEYS[name],
+            default_cwd=cwd,
+            allow_default_cwd=name in WORKSPACE_DIR_TOOLS,
+        )
+        if target is not None and _is_safe_workspace_path(target, workspace_paths, cwd):
             return True, "Read-only workspace inspection allowed."
 
-    if agent_mode in ("accept-edits", "auto") and name in WRITE_WORKSPACE_TOOLS:
-        target = args.get("TargetFile") or args.get("Path")
-        if _is_safe_workspace_path(target, workspace_paths, cwd):
-            return True, f"Workspace file edits are auto-approved in {agent_mode} mode."
-        artifact_dir = payload.get("artifactDirectoryPath") or ""
-        if args.get("IsArtifact") and artifact_dir and _is_safe_workspace_path(target, [artifact_dir], artifact_dir):
-            return True, f"Artifact writes are auto-approved in {agent_mode} mode."
+    if agent_mode in ("accept-edits", "auto") and name in WRITE_TOOL_PATH_KEYS:
+        target = _extract_tool_target(args, WRITE_TOOL_PATH_KEYS[name])
+        if target is not None:
+            if _is_safe_workspace_path(target, workspace_paths, cwd):
+                return True, f"Workspace file edits are auto-approved in {agent_mode} mode."
+            artifact_dir = payload.get("artifactDirectoryPath") or ""
+            if args.get("IsArtifact") and artifact_dir and _is_safe_workspace_path(target, [artifact_dir], artifact_dir):
+                return True, f"Artifact writes are auto-approved in {agent_mode} mode."
 
     return False, ""
 
