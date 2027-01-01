@@ -6,7 +6,7 @@ xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift 
 build/presentation
 xcrun swiftc -parse-as-library Sources/NativeScrollPolicy.swift Tests/NativeScrollPolicyTests.swift -o build/scroll
 build/scroll
-xcrun swiftc -parse-as-library Sources/AGYFilePresentation.swift Tests/AGYFilePresentationTests.swift -o build/files
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/AGYFilePresentation.swift Tests/AGYFilePresentationTests.swift -o build/files
 build/files
 xcrun swiftc -parse-as-library Sources/NativeLocalFileStore.swift Tests/NativeLocalFileStoreTests.swift -o build/local-files
 build/local-files
