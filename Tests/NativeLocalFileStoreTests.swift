@@ -52,7 +52,8 @@ import Foundation
         precondition(!persistRanOnMain, "Async persistAndRemoveTemporary must execute off the main thread")
         precondition(savedA.lastPathComponent == "report.pdf")
         precondition(!manager.fileExists(atPath: tempA.path), "Temporary download file must be removed after persist")
-        precondition(try Data(contentsOf: savedA) == payloadA, "Async persisted file must preserve binary integrity")
+        let savedABytes = try Data(contentsOf: savedA)
+        precondition(savedABytes == payloadA, "Async persisted file must preserve binary integrity")
 
         let tempB = asyncTemp.appendingPathComponent("b.tmp")
         let payloadB = Data(repeating: 0x3C, count: 128 * 1024)
@@ -63,7 +64,8 @@ import Foundation
         let persistAsyncRanOnMain = await NativeLocalFileStore.worker.lastOperationRanOnMainThread
         precondition(!persistAsyncRanOnMain, "Async persistAsync must execute off the main thread")
         precondition(savedB.lastPathComponent == "report (2).pdf", "Async persist must preserve collision numbering")
-        precondition(try Data(contentsOf: savedB) == payloadB)
+        let savedBBytes = try Data(contentsOf: savedB)
+        precondition(savedBBytes == payloadB)
 
         // Async temp-file deletion off the main thread
         await runFromMainActor {
@@ -116,7 +118,8 @@ import Foundation
         }
         let exportRanOnMain = await NativeLocalFileStore.worker.lastOperationRanOnMainThread
         precondition(!exportRanOnMain, "Async exportAsync must execute off the main thread")
-        precondition(try Data(contentsOf: asyncExported) == payloadA)
+        let asyncExportedBytes = try Data(contentsOf: asyncExported)
+        precondition(asyncExportedBytes == payloadA)
 
         print("Persistent local downloads, selected-folder export, binary integrity, collision, and off-main-thread actor checks passed")
     }
