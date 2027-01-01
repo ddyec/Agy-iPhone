@@ -6,7 +6,7 @@ xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift 
 build/presentation
 xcrun swiftc -parse-as-library Sources/NativeScrollPolicy.swift Tests/NativeScrollPolicyTests.swift -o build/scroll
 build/scroll
-xcrun swiftc -parse-as-library Sources/AGYFilePresentation.swift Tests/AGYFilePresentationTests.swift -o build/files
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/AGYFilePresentation.swift Tests/AGYFilePresentationTests.swift -o build/files
 build/files
 xcrun swiftc -parse-as-library Sources/NativeLocalFileStore.swift Tests/NativeLocalFileStoreTests.swift -o build/local-files
 build/local-files
@@ -16,6 +16,12 @@ xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift 
 build/cache
 xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/AGYStoreObservationSupport.swift Tests/AGYStoreObservationTests.swift -o build/store-observation
 build/store-observation
+xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeNetworking.swift Sources/NativeDownloadLinks.swift Sources/NativeMarkdownTableSupport.swift Tests/NativeMarkdownTableTests.swift -o build/markdown-table
+build/markdown-table
+xcrun swiftc -parse-as-library Sources/NativeSVGDocument.swift Tests/NativeSVGDocumentTests.swift -o build/svg-document
+build/svg-document
+xcrun swiftc -parse-as-library Shared/AGYActivityState.swift Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeNetworking.swift Sources/NativeDownloadLinks.swift Sources/NativeAttachmentReader.swift Sources/NativeLocalFileStore.swift Sources/NativeMediaPreviewCache.swift Sources/NativeCache.swift Sources/AGYConfigurationMemory.swift Sources/AGYAPI.swift Sources/AGYStoreStartupSupport.swift Tests/AGYStoreStartupTests.swift -o build/store-startup
+build/store-startup
 swift scripts/prepare-icon.swift
 xcodebuild -project AGY.xcodeproj -scheme AGY -configuration Release \
   -destination 'generic/platform=iOS' -archivePath build/AGY.xcarchive \

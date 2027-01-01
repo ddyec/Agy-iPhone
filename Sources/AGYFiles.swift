@@ -9,6 +9,7 @@ struct AGYFiles: View {
     @State private var scope = "workspace"
     @State private var path = ""
     @State private var listing: AGYFileListing?
+    @State private var visibleEntries: [AGYFileEntry] = []
     @State private var search = ""
     @State private var showHidden = false
     @State private var newest = false
@@ -27,16 +28,6 @@ struct AGYFiles: View {
 
     private var pathSegments: [String] {
         path.split(separator: "/").map(String.init)
-    }
-
-    private var visible: [AGYFileEntry] {
-        (listing?.entries ?? []).filter {
-            (showHidden || !$0.name.hasPrefix(".")) &&
-            (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
-        }.sorted {
-            if $0.directory != $1.directory { return $0.directory }
-            return newest ? $0.modified > $1.modified : $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
     }
 
     var body: some View {
@@ -117,19 +108,19 @@ struct AGYFiles: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
                         .agyCard(cornerRadius: 20)
-                    } else if visible.isEmpty, issue == nil {
+                    } else if visibleEntries.isEmpty, issue == nil {
                         emptyStateView
-                    } else if !visible.isEmpty {
+                    } else if !visibleEntries.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             AGYSectionHeader(
                                 title: path.isEmpty ? scopeTitle : pathSegments.last ?? scopeTitle,
-                                badge: "\(visible.count) 项"
+                                badge: "\(visibleEntries.count) 项"
                             )
 
                             LazyVStack(spacing: 0) {
-                                ForEach(Array(visible.enumerated()), id: \.element.id) { index, entry in
+                                ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { index, entry in
                                     fileRow(entry)
-                                    if index + 1 < visible.count {
+                                    if index + 1 < visibleEntries.count {
                                         Divider()
                                             .padding(.leading, 62)
                                             .opacity(0.45)
@@ -179,8 +170,11 @@ struct AGYFiles: View {
             }
             .sensoryFeedback(.selection, trigger: mentionFeedback)
             .refreshable { await load() }
-            .task(id: context) { path = ""; listing = nil; await load() }
-            .onChange(of: scope) { _, _ in path = ""; listing = nil; Task { await load() } }
+            .task(id: context) { path = ""; updateListing(nil); await load() }
+            .onChange(of: scope) { _, _ in path = ""; updateListing(nil); Task { await load() } }
+            .onChange(of: search) { _, _ in refreshVisibleEntries() }
+            .onChange(of: showHidden) { _, _ in refreshVisibleEntries() }
+            .onChange(of: newest) { _, _ in refreshVisibleEntries() }
             .sheet(item: $preview) { NativeDownloadedFile(url: $0.url) }
             .sheet(item: $picker) { selection in
                 if selection == .files {
@@ -190,6 +184,23 @@ struct AGYFiles: View {
                 }
             }
         }
+    }
+    private func updateListing(_ newListing: AGYFileListing?) {
+        listing = newListing
+        refreshVisibleEntries()
+    }
+
+    private func refreshVisibleEntries() {
+        guard let entries = listing?.entries else {
+            visibleEntries = []
+            return
+        }
+        visibleEntries = AGYFilePresentation.visibleEntries(
+            entries,
+            showHidden: showHidden,
+            search: search,
+            newest: newest
+        )
     }
 
     private var scopeTitle: String {
@@ -417,7 +428,7 @@ struct AGYFiles: View {
     @MainActor private func load() async {
         #if DEBUG
         if store.snapshotMode, let mock = store.snapshotMockListing {
-            listing = mock
+            updateListing(mock)
             loading = false
             issue = nil
             return
@@ -438,13 +449,13 @@ struct AGYFiles: View {
             } else if source == "workspace" {
                 result = try await api.json("workspace", query: ["cwd": store.cwd, "path": folder])
             } else {
-                listing = nil; return
+                updateListing(nil); return
             }
             guard requestID == token, context == original, scope == source, path == folder else { return }
-            listing = result
+            updateListing(result)
         } catch {
             if requestID == token, context == original, !error.isBenignCancellation {
-                listing = nil
+                updateListing(nil)
                 issue = error.localizedDescription
             }
         }

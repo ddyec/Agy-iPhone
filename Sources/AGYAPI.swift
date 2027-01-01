@@ -1,18 +1,11 @@
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 final class AGYRedirectPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-}
-final class AGYExternalRedirectPolicy: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, url.scheme == "https", url.user == nil, url.password == nil else { completionHandler(nil); return }
-        var clean = request
-        clean.setValue(nil, forHTTPHeaderField: "Authorization"); clean.setValue(nil, forHTTPHeaderField: "Cookie")
-        completionHandler(clean)
-    }
 }
 final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
     private let continuation: AsyncThrowingStream<AGYSession, Error>.Continuation
@@ -130,14 +123,20 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
 @MainActor final class AGYAPI {
     var credentials: AGYCredentials
     private let policy = AGYRedirectPolicy()
-    private let externalPolicy = AGYExternalRedirectPolicy()
     private let session: URLSession
-    private let externalSession: URLSession
+    private let externalConfig: URLSessionConfiguration
+    private let protocolClasses: [AnyClass]?
     private let userAgent: String
     static let maxPreviewBytes = 25 * 1024 * 1024
-    init(credentials: AGYCredentials) {
+    static let maxExternalDownloadBytes = 100 * 1024 * 1024
+    init(credentials: AGYCredentials, protocolClasses: [AnyClass]? = nil) {
         self.credentials = credentials
+        self.protocolClasses = protocolClasses
+        #if canImport(UIKit)
         let os = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
+        #else
+        let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: ".", with: "_")
+        #endif
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.6"
         self.userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS \(os) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AGY-iPhone/\(version)"
         let config = URLSessionConfiguration.ephemeral
@@ -145,6 +144,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         config.timeoutIntervalForResource = 600
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses { config.protocolClasses = protocolClasses }
         session = URLSession(configuration: config, delegate: policy, delegateQueue: nil)
         let externalConfig = URLSessionConfiguration.ephemeral
         externalConfig.timeoutIntervalForRequest = 65
@@ -153,7 +153,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         externalConfig.urlCredentialStorage = nil
         externalConfig.httpShouldSetCookies = false
         externalConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-        externalSession = URLSession(configuration: externalConfig, delegate: externalPolicy, delegateQueue: nil)
+        self.externalConfig = externalConfig
     }
     func request(_ path: String, query: [String: String] = [:], method: String = "GET", body: WireValue? = nil) throws -> URLRequest {
         var target = URLComponents(url: credentials.url.appendingPathComponent("v1").appendingPathComponent(path), resolvingAgainstBaseURL: false)!
@@ -197,23 +197,44 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         var req = try request("sessions/\(sessionID)/files", query: ["path": path])
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (temporary, response) = try await session.download(for: req)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try validate(response)
-        return try protect(temporary, name: NativeFileRules.safeFilename(name ?? path))
+        return try await persistDownload(temporary, response: response, name: NativeFileRules.safeFilename(name ?? path))
     }
-    private func protect(_ temporary: URL, name: String) throws -> URL {
-        let saved = try NativeLocalFileStore.persist(temporary, name: name)
-        try? FileManager.default.removeItem(at: temporary)
-        return saved
+
+    private func persistDownload(_ temporary: URL, response: URLResponse, name: String) async throws -> URL {
+        do {
+            try validate(response)
+        } catch {
+            await NativeLocalFileStore.removeTemporaryAsync(at: temporary)
+            throw error
+        }
+        return try await NativeLocalFileStore.persistAndRemoveTemporary(temporary, name: name)
     }
 
     func downloadExternal(_ url: URL) async throws -> URL {
-        guard NativeDownloadLinks.isExternalFile(url) else { throw AGYError.message("不支持此下载地址") }
+        let gatewayHost = credentials.url.host ?? NativeDownloadLinks.host
+        guard NativeDownloadLinks.isExternalFile(url, gatewayHost: gatewayHost) else { throw AGYError.message("不支持此下载地址") }
         // No gateway authorization header is ever added to external downloads.
-        let (temporary, response) = try await externalSession.download(from: url)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try validate(response)
-        return try protect(temporary, name: NativeFileRules.safeFilename(response.suggestedFilename ?? url.lastPathComponent))
+        do {
+            let (temporary, response) = try await NativeBoundedStreamReader.downloadToTemporaryFile(
+                for: URLRequest(url: url),
+                configuration: externalConfig,
+                maxBytes: Self.maxExternalDownloadBytes,
+                redirectHandler: { AGYExternalRedirectPolicy.sanitizedRedirect(for: $0, gatewayHost: gatewayHost) }
+            )
+            return try await NativeLocalFileStore.persistAndRemoveTemporary(
+                temporary,
+                name: NativeFileRules.safeFilename(response.suggestedFilename ?? url.lastPathComponent)
+            )
+        } catch let error as NativeBoundedStreamError {
+            switch error {
+            case .tooLarge:
+                throw AGYError.message("文件超过 100 MB 限制")
+            case .httpStatus(let code):
+                throw AGYError.message("服务器返回 HTTP \(code)")
+            case .invalidResponse:
+                throw AGYError.message("服务器响应无效")
+            }
+        }
     }
 
     func downloadPreviewData(_ path: String, sessionID: String) async throws -> Data {
@@ -225,10 +246,27 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
     }
 
     func downloadExternalPreviewData(_ url: URL) async throws -> Data {
-        guard NativeDownloadLinks.isExternalFile(url) else { throw AGYError.message("不支持此下载地址") }
+        let gatewayHost = credentials.url.host ?? NativeDownloadLinks.host
+        guard NativeDownloadLinks.isExternalFile(url, gatewayHost: gatewayHost) else { throw AGYError.message("不支持此下载地址") }
         // No gateway authorization header is ever added to external preview downloads.
-        let (temporary, response) = try await externalSession.download(from: url)
-        return try await readTransientPreview(temporary, response: response)
+        do {
+            let (data, _) = try await NativeBoundedStreamReader.fetchData(
+                for: URLRequest(url: url),
+                configuration: externalConfig,
+                maxBytes: Self.maxPreviewBytes,
+                redirectHandler: { AGYExternalRedirectPolicy.sanitizedRedirect(for: $0, gatewayHost: gatewayHost) }
+            )
+            return data
+        } catch let error as NativeBoundedStreamError {
+            switch error {
+            case .tooLarge:
+                throw AttachmentImportError.tooLarge
+            case .httpStatus(let code):
+                throw AGYError.message("服务器返回 HTTP \(code)")
+            case .invalidResponse:
+                throw AGYError.message("服务器响应无效")
+            }
+        }
     }
 
     private func readTransientPreview(_ temporary: URL, response: URLResponse) async throws -> Data {
@@ -277,6 +315,7 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
         config.timeoutIntervalForResource = 600
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses { config.protocolClasses = protocolClasses }
 
         let queue = OperationQueue()
         queue.name = "com.ddyec.agy.sse"
@@ -310,6 +349,5 @@ final class AGYSSEStreamDelegate: NSObject, URLSessionDataDelegate {
     }
     func invalidate() {
         session.invalidateAndCancel()
-        externalSession.invalidateAndCancel()
     }
 }

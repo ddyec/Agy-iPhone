@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 struct NativeMediaPreviewCacheResult: Sendable {
     let data: Data
@@ -224,6 +227,317 @@ actor NativeMediaPreviewCache {
         for entry in entries where totalBytes > maxBytes {
             try? manager.removeItem(at: entry.url)
             totalBytes -= entry.size
+        }
+    }
+}
+
+/// Centralized gating rules for `NativeMediaPreview` so external URLs never trigger
+/// zero-click outbound fetches or unprompted decode-failure refetches.
+enum NativeMediaPreviewLoadPolicy {
+    static func requiresUserConsent(hasURL: Bool, isGatewayURL: Bool, hasInlineContent: Bool) -> Bool {
+        guard hasURL, !hasInlineContent else { return false }
+        return !isGatewayURL
+    }
+
+    static func shouldAutoLoad(
+        hasURL: Bool,
+        isGatewayURL: Bool,
+        hasInlineContent: Bool,
+        userConsented: Bool
+    ) -> Bool {
+        if !requiresUserConsent(hasURL: hasURL, isGatewayURL: isGatewayURL, hasInlineContent: hasInlineContent) {
+            return true
+        }
+        return userConsented
+    }
+
+    static func shouldRetryDecodeFailure(isGatewayURL: Bool, loadedFromDiskCache: Bool) -> Bool {
+        isGatewayURL && loadedFromDiskCache
+    }
+}
+
+enum NativeBoundedStreamError: Error, Equatable, Sendable {
+    case invalidResponse
+    case httpStatus(Int)
+    case tooLarge(limit: Int)
+}
+
+/// Streaming `URLSessionDataDelegate` reader that validates `expectedContentLength`
+/// and aborts immediately once streamed bytes exceed `maxBytes` (even when `Content-Length` is omitted).
+enum NativeBoundedStreamReader {
+    static func fetchData(
+        for request: URLRequest,
+        configuration: URLSessionConfiguration,
+        maxBytes: Int,
+        redirectHandler: (@Sendable (URLRequest) -> URLRequest?)? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        let delegate = StreamDelegate(
+            maxBytes: max(0, maxBytes),
+            destinationURL: nil,
+            redirectHandler: redirectHandler
+        )
+        let result = try await run(delegate: delegate, request: request, configuration: configuration)
+        guard case .memory(let data, let response) = result else {
+            throw NativeBoundedStreamError.invalidResponse
+        }
+        return (data, response)
+    }
+
+    static func downloadToTemporaryFile(
+        for request: URLRequest,
+        configuration: URLSessionConfiguration,
+        maxBytes: Int,
+        redirectHandler: (@Sendable (URLRequest) -> URLRequest?)? = nil
+    ) async throws -> (URL, HTTPURLResponse) {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-ext-download-\(UUID().uuidString)", isDirectory: false)
+        let delegate = StreamDelegate(
+            maxBytes: max(0, maxBytes),
+            destinationURL: tempURL,
+            redirectHandler: redirectHandler
+        )
+        let result = try await run(delegate: delegate, request: request, configuration: configuration)
+        guard case .file(let url, let response) = result else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw NativeBoundedStreamError.invalidResponse
+        }
+        return (url, response)
+    }
+
+    private enum StreamOutcome: @unchecked Sendable {
+        case memory(Data, HTTPURLResponse)
+        case file(URL, HTTPURLResponse)
+    }
+
+    private static func run(
+        delegate: StreamDelegate,
+        request: URLRequest,
+        configuration: URLSessionConfiguration
+    ) async throws -> StreamOutcome {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(continuation: continuation, request: request, configuration: configuration)
+            }
+        } onCancel: {
+            delegate.cancelFromTask()
+        }
+    }
+
+    private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let maxBytes: Int
+        private let destinationURL: URL?
+        private let redirectHandler: (@Sendable (URLRequest) -> URLRequest?)?
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<StreamOutcome, Error>?
+        private var session: URLSession?
+        private var task: URLSessionDataTask?
+        private var cancelledBeforeStart = false
+        private var finished = false
+
+        // Accessed only on the serial delegate queue (and cleaned up under lock on terminal transition).
+        private var httpResponse: HTTPURLResponse?
+        private var buffer = Data()
+        private var fileHandle: FileHandle?
+        private var receivedBytes = 0
+
+        init(
+            maxBytes: Int,
+            destinationURL: URL?,
+            redirectHandler: (@Sendable (URLRequest) -> URLRequest?)?
+        ) {
+            self.maxBytes = maxBytes
+            self.destinationURL = destinationURL
+            self.redirectHandler = redirectHandler
+        }
+
+        func start(
+            continuation: CheckedContinuation<StreamOutcome, Error>,
+            request: URLRequest,
+            configuration: URLSessionConfiguration
+        ) {
+            let taskToResume: URLSessionDataTask?
+            lock.lock()
+            if cancelledBeforeStart || finished {
+                finished = true
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            let queue = OperationQueue()
+            queue.name = "com.ddyec.agy.bounded-stream"
+            queue.maxConcurrentOperationCount = 1
+            queue.qualityOfService = .userInitiated
+            let configCopy = (configuration.copy() as? URLSessionConfiguration) ?? configuration
+            let createdSession = URLSession(configuration: configCopy, delegate: self, delegateQueue: queue)
+            let createdTask = createdSession.dataTask(with: request)
+            self.session = createdSession
+            self.task = createdTask
+            taskToResume = createdTask
+            lock.unlock()
+            taskToResume?.resume()
+        }
+
+        func cancelFromTask() {
+            lock.lock()
+            cancelledBeforeStart = true
+            let activeTask = task
+            let activeSession = session
+            let cont = finishLocked(removeTempFile: true)
+            lock.unlock()
+            activeTask?.cancel()
+            activeSession?.invalidateAndCancel()
+            cont?.resume(throwing: CancellationError())
+        }
+
+        private func isFinished() -> Bool {
+            lock.lock()
+            let done = finished
+            lock.unlock()
+            return done
+        }
+
+        private func finishLocked(removeTempFile: Bool) -> CheckedContinuation<StreamOutcome, Error>? {
+            guard !finished else { return nil }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            if let handle = fileHandle {
+                try? handle.close()
+                fileHandle = nil
+            }
+            if removeTempFile, let destinationURL {
+                try? FileManager.default.removeItem(at: destinationURL)
+            }
+            return cont
+        }
+
+        private func fail(_ error: Error, cancelTask: URLSessionTask? = nil) {
+            lock.lock()
+            let activeSession = session
+            let cont = finishLocked(removeTempFile: true)
+            lock.unlock()
+            cancelTask?.cancel()
+            activeSession?.invalidateAndCancel()
+            cont?.resume(throwing: error)
+        }
+
+        private func succeed(_ outcome: StreamOutcome) {
+            lock.lock()
+            let activeSession = session
+            let cont = finishLocked(removeTempFile: false)
+            lock.unlock()
+            activeSession?.finishTasksAndInvalidate()
+            cont?.resume(returning: outcome)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard !isFinished() else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(redirectHandler?(request))
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard !isFinished() else {
+                completionHandler(.cancel)
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                fail(NativeBoundedStreamError.invalidResponse)
+                completionHandler(.cancel)
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                fail(NativeBoundedStreamError.httpStatus(http.statusCode))
+                completionHandler(.cancel)
+                return
+            }
+            if http.expectedContentLength > Int64(maxBytes) {
+                fail(NativeBoundedStreamError.tooLarge(limit: maxBytes))
+                completionHandler(.cancel)
+                return
+            }
+            httpResponse = http
+            if let destinationURL {
+                let created = FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
+                guard created, let handle = try? FileHandle(forWritingTo: destinationURL) else {
+                    fail(NativeBoundedStreamError.invalidResponse)
+                    completionHandler(.cancel)
+                    return
+                }
+                lock.lock()
+                let alreadyFinished = finished
+                if !alreadyFinished {
+                    fileHandle = handle
+                }
+                lock.unlock()
+                if alreadyFinished {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    completionHandler(.cancel)
+                    return
+                }
+            } else if http.expectedContentLength > 0 {
+                let initialCapacity = min(Int(http.expectedContentLength), min(maxBytes, 1024 * 1024))
+                buffer.reserveCapacity(initialCapacity)
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !isFinished() else { return }
+            guard data.count <= maxBytes - receivedBytes else {
+                fail(NativeBoundedStreamError.tooLarge(limit: maxBytes), cancelTask: dataTask)
+                return
+            }
+            receivedBytes += data.count
+            if destinationURL != nil {
+                var writeError: Error?
+                lock.lock()
+                if !finished, let handle = fileHandle {
+                    do {
+                        try handle.write(contentsOf: data)
+                    } catch {
+                        writeError = error
+                    }
+                }
+                lock.unlock()
+                if let writeError {
+                    fail(writeError, cancelTask: dataTask)
+                }
+            } else {
+                buffer.append(data)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard !isFinished() else { return }
+            if let error {
+                fail(error)
+                return
+            }
+            guard let httpResponse else {
+                fail(NativeBoundedStreamError.invalidResponse)
+                return
+            }
+            if let destinationURL {
+                succeed(.file(destinationURL, httpResponse))
+            } else {
+                succeed(.memory(buffer, httpResponse))
+            }
         }
     }
 }

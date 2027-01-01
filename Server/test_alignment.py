@@ -351,6 +351,10 @@ class AlignmentTests(unittest.TestCase):
 
             # review mode: safe in-workspace read tools auto-allow
             self.assertEqual(run_hook("view_file", {"AbsolutePath": str(self.project_a / "src.py")})["decision"], "allow")
+            self.assertEqual(run_hook("read_file", {"Path": str(self.project_a / "src.py")})["decision"], "allow")
+            self.assertEqual(run_hook("list_dir", {})["decision"], "allow")
+            self.assertEqual(run_hook("list_dir", {"DirectoryPath": str(self.project_a)})["decision"], "allow")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "Pattern": "*.py"})["decision"], "allow")
             self.assertEqual(run_hook("grep_search", {"SearchPath": str(self.project_a), "Query": "print"})["decision"], "allow")
             self.assertEqual(run_hook("connected_device_inspect", {})["decision"], "allow")
 
@@ -362,8 +366,82 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py")}, agent_mode="plan", approve=False)["decision"], "deny")
             self.assertEqual(run_hook("run_command", {"CommandLine": "echo hi"}, approve=True)["decision"], "allow")
 
-            # accept-edits mode: in-workspace writes auto-allow, run_command still asks
+            # review mode: smuggled read calls with decoy/extra/invalid path keys must route to ApprovalBridge
+            self.assertEqual(
+                run_hook("grep_search", {"AbsolutePath": str(self.project_a / "src.py"), "SearchPath": str(outside), "Query": "secret"}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("read_file", {"AbsolutePath": str(self.project_a / "src.py"), "Path": str(self.project_a / ".env")}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"AbsolutePath": str(self.project_a / "src.py"), "DirectoryPath": str(self.root)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("find_by_name", {"AbsolutePath": str(self.project_a / "src.py"), "SearchDirectory": str(self.root)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"AbsolutePath": str(self.project_a / "src.py")}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("grep_search", {"SearchPath": str(self.project_a), "RootDir": str(self.root), "Query": "print"}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("view_file", {"AbsolutePath": str(self.project_a / "src.py"), "absolutepath": str(outside)}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("list_dir", {"DirectoryPath": None}, approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("view_file", {"AbsolutePath": [str(self.project_a / "src.py")]}, approve=False)["decision"],
+                "deny",
+            )
+
+            # accept-edits mode: in-workspace writes and artifact writes auto-allow, smuggled writes and run_command still ask
             self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py"), "EmptyFile": False}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "FullPath": True})["decision"], "allow")
+            self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py"), "EmptyFile": str(outside)}, agent_mode="accept-edits", approve=False)["decision"], "deny")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "FullPath": str(outside)}, approve=False)["decision"], "deny")
+            self.assertEqual(run_hook("write_file", {"Path": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("edit_file", {"Path": str(self.project_a / "src.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(
+                run_hook("write_to_file", {"TargetFile": str(self.root / "artifacts" / "plan.md"), "IsArtifact": True}, agent_mode="accept-edits")["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                run_hook("write_file", {"TargetFile": str(self.project_a / "src.py"), "Path": str(outside)}, agent_mode="accept-edits", approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook("edit_file", {"TargetFile": str(self.project_a / "src.py"), "Path": str(outside)}, agent_mode="accept-edits", approve=False)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook(
+                    "write_to_file",
+                    {"TargetFile": str(self.root / "artifacts" / "plan.md"), "Path": str(outside), "IsArtifact": True},
+                    agent_mode="accept-edits",
+                    approve=False,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                run_hook(
+                    "write_file",
+                    {"TargetFile": str(self.root / "artifacts" / "plan.md"), "Path": str(outside), "IsArtifact": True},
+                    agent_mode="accept-edits",
+                    approve=False,
+                )["decision"],
+                "deny",
+            )
             self.assertEqual(run_hook("run_command", {"CommandLine": "echo hi"}, agent_mode="accept-edits", approve=False)["decision"], "deny")
 
             # strict mode: even in-workspace view_file must prompt via ApprovalBridge
@@ -862,6 +940,120 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual([st["index"] for st in steps], list(range(1, step_count + 1)))
         self.assertEqual(steps[-1]["thinking"], f"Thought {step_count}")
         self.assertLess(elapsed_ms, 200.0)
+
+    def test_conditional_304_idle_active_live_update_and_deleted(self):
+        import copy
+        from unittest import mock
+
+        cid = str(uuid.uuid4())
+        logs_dir = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript = logs_dir / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Hello"}) + "\n",
+            encoding="utf-8",
+        )
+
+        s = self.g.create({"cwd": str(self.project_a)})
+        sid = s["id"]
+        s["conversationID"] = cid
+        s["messages"] = [
+            {"id": "u1", "role": "user", "text": "Hello"},
+            {"id": "a1", "role": "assistant", "text": "", "steps": [], "tools": []},
+        ]
+        self.g.save(s)
+        idle_rev = s["revision"]
+
+        server = Server(("127.0.0.1", 0), self.g)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = "127.0.0.1", server.server_port
+        headers = {"Authorization": "Bearer " + self.g.key}
+
+        def call(method, path):
+            conn = http.client.HTTPConnection(host, port, timeout=4)
+            try:
+                conn.request(method, path, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        try:
+            # 1. Warm idle 304 avoids _load_session_locked and copy.deepcopy
+            with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("should not load full session")), \
+                 mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("should not deepcopy")):
+                code, body = call("GET", f"/v1/sessions/{sid}?since_revision={idle_rev}")
+                self.assertEqual(code, 304)
+                self.assertEqual(body, b"")
+
+            # 2. Cold idle 304 (cache cleared) reads session_summaries, avoids _load_session_locked and deepcopy
+            with self.g.lock:
+                self.g._session_revisions.clear()
+                self.g._session_running.clear()
+            with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("should not load full session")), \
+                 mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("should not deepcopy")):
+                code, body = call("GET", f"/v1/sessions/{sid}?since_revision={idle_rev}")
+                self.assertEqual(code, 304)
+                self.assertEqual(body, b"")
+
+            # 3. Active running session 304 avoids _load_session_locked and copy.deepcopy
+            s = self.g.get(sid)
+            s["running"] = True
+            with self.g.lock:
+                self.g.active_sessions[sid] = {"session": copy.deepcopy(s), "dirty": False, "last_flush": time.monotonic()}
+                self.g._save_locked(self.g.active_sessions[sid]["session"])
+                active_rev = self.g.active_sessions[sid]["session"]["revision"]
+            # Prime transcript cursor once
+            self.g.refresh_live_transcript(sid, since_revision=active_rev)
+            with self.g.lock:
+                active_rev = self.g.active_sessions[sid]["session"]["revision"]
+            with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("should not load full session")), \
+                 mock.patch("gateway.copy.deepcopy", side_effect=AssertionError("should not deepcopy")):
+                code, body = call("GET", f"/v1/sessions/{sid}?since_revision={active_rev}")
+                self.assertEqual(code, 304)
+                self.assertEqual(body, b"")
+
+            # 4. Live transcript append bumps revision from 304 -> 200 on active session
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "t1", "content": "Active live step"}) + "\n")
+            code, body = call("GET", f"/v1/sessions/{sid}?since_revision={active_rev}")
+            self.assertEqual(code, 200)
+            payload = json.loads(body)
+            self.assertGreater(payload["revision"], active_rev)
+            self.assertEqual(payload["messages"][-1]["steps"][-1]["text"], "Active live step")
+
+            # 5. Running session stored ONLY in SQLite (not in active_sessions) still checks transcript before 304
+            with self.g.lock:
+                self.g._flush_active_locked(sid)
+                self.g.active_sessions.pop(sid, None)
+            sqlite_rev = payload["revision"]
+            with mock.patch.object(self.g, "_load_session_locked", side_effect=AssertionError("unchanged SQLite running session should not full-load")):
+                code, body = call("GET", f"/v1/sessions/{sid}?since_revision={sqlite_rev}")
+                self.assertEqual(code, 304)
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "thinking": "t2", "content": "SQLite live step"}) + "\n")
+            code, body = call("GET", f"/v1/sessions/{sid}?since_revision={sqlite_rev}")
+            self.assertEqual(code, 200)
+            payload2 = json.loads(body)
+            self.assertGreater(payload2["revision"], sqlite_rev)
+            self.assertEqual(payload2["messages"][-1]["steps"][-1]["text"], "SQLite live step")
+
+            # 6. Deleted session returns 404 on conditional poll
+            s_done = self.g.get(sid)
+            s_done["running"] = False
+            self.g.save(s_done)
+            del_rev = s_done["revision"]
+            self.g.delete(sid)
+            code, _ = call("GET", f"/v1/sessions/{sid}?since_revision={del_rev}")
+            self.assertEqual(code, 404)
+            with self.assertRaises(Failure) as err:
+                self.g.refresh_live_transcript(sid, since_revision=del_rev)
+            self.assertEqual(err.exception.status, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
 
 
 if __name__ == "__main__":

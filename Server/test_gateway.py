@@ -1,6 +1,9 @@
+import base64
+import gzip
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -11,7 +14,7 @@ import urllib.request
 import urllib.error
 import uuid
 
-from gateway import Gateway, Server, Failure
+from gateway import Gateway, Server, Failure, GZIP_MIN_BYTES, accepts_gzip
 
 FAKE = '''#!/usr/bin/env python3
 import json,sys,time
@@ -508,6 +511,240 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(recovered["messages"], running_session["messages"])
         finally:
             upgraded.db.close()
+
+    def test_accepts_gzip_header_parsing(self):
+        self.assertFalse(accepts_gzip(""))
+        self.assertFalse(accepts_gzip(None))
+        self.assertTrue(accepts_gzip("gzip"))
+        self.assertTrue(accepts_gzip("GZIP"))
+        self.assertTrue(accepts_gzip("deflate, gzip, br"))
+        self.assertTrue(accepts_gzip("br, gzip;q=0.5"))
+        self.assertTrue(accepts_gzip("gzip;q=1.0"))
+        self.assertFalse(accepts_gzip("gzip;q=0"))
+        self.assertFalse(accepts_gzip("gzip; q=0.0"))
+        self.assertFalse(accepts_gzip("deflate, gzip;q=0.000, br"))
+        self.assertFalse(accepts_gzip("gzip;q=invalid"))
+        self.assertFalse(accepts_gzip("gzip;q=nan"))
+        self.assertFalse(accepts_gzip("deflate, br"))
+        self.assertFalse(accepts_gzip("gzipped"))
+        self.assertFalse(accepts_gzip("*"))
+
+    def test_http_gzip_compression_negotiation(self):
+        # Populate a multi-turn session whose JSON representation is well above GZIP_MIN_BYTES.
+        s = self.g.create({})
+        sid = s["id"]
+        for i in range(20):
+            s["messages"].append({"id": f"u{i}", "role": "user", "text": f"Turn {i}: please inspect the gateway compression behavior."})
+            s["messages"].append({"id": f"a{i}", "role": "assistant", "text": f"Turn {i} reply: " + ("repetitive markdown response content " * 8)})
+        self.g.save(s)
+
+        server = Server(("127.0.0.1", 0), self.g)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+
+        def fetch(path, method="GET", body=None, accept_encoding=None):
+            headers = {"Authorization": "Bearer " + self.g.key}
+            if accept_encoding is not None:
+                headers["Accept-Encoding"] = accept_encoding
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+
+        try:
+            # 1. Large multi-turn session response without Accept-Encoding stays plain UTF-8 JSON.
+            status, plain_headers, plain_raw = fetch(f"/v1/sessions/{sid}")
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(len(plain_raw), GZIP_MIN_BYTES)
+            self.assertNotIn("Content-Encoding", plain_headers)
+            self.assertEqual(plain_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(plain_headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(plain_headers.get("Cache-Control"), "no-store")
+            self.assertEqual(int(plain_headers["Content-Length"]), len(plain_raw))
+            plain_json = json.loads(plain_raw.decode("utf-8"))
+
+            # 2. Same response with Accept-Encoding: gzip is compressed and significantly smaller.
+            status, gz_headers, gz_raw = fetch(f"/v1/sessions/{sid}", accept_encoding="gzip, deflate")
+            self.assertEqual(status, 200)
+            self.assertEqual(gz_headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(gz_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(gz_headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(gz_headers.get("Cache-Control"), "no-store")
+            self.assertEqual(int(gz_headers["Content-Length"]), len(gz_raw))
+            self.assertLess(len(gz_raw), len(plain_raw) // 2)
+            self.assertEqual(json.loads(gzip.decompress(gz_raw).decode("utf-8")), plain_json)
+
+            # 3. Accept-Encoding omitting gzip or explicitly setting q=0 returns plain JSON.
+            for header_val in ("deflate, br", "gzip;q=0", "br, gzip; q=0.0"):
+                status, hdrs, raw = fetch(f"/v1/sessions/{sid}", accept_encoding=header_val)
+                self.assertEqual(status, 200)
+                self.assertNotIn("Content-Encoding", hdrs)
+                self.assertEqual(hdrs.get("Vary"), "Accept-Encoding")
+                self.assertEqual(raw, plain_raw)
+
+            # 4. Small JSON response below GZIP_MIN_BYTES stays uncompressed even with Accept-Encoding: gzip.
+            status, small_headers, small_raw = fetch("/v1/status", accept_encoding="gzip")
+            self.assertEqual(status, 200)
+            self.assertLess(len(small_raw), GZIP_MIN_BYTES)
+            self.assertNotIn("Content-Encoding", small_headers)
+            self.assertEqual(small_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(json.loads(small_raw.decode("utf-8"))["name"], "AGY")
+
+            # 5. Incompressible payload >= GZIP_MIN_BYTES stays uncompressed if gzip does not shrink it.
+            s_rand = self.g.create({})
+            # Random bytes encoded as base64 can still compress slightly; mock gzip.compress to
+            # deterministically verify the len(gz) < len(data) guard.
+            s_rand["messages"].append({"id": "r1", "role": "user", "text": base64.b64encode(os.urandom(GZIP_MIN_BYTES)).decode("ascii")})
+            self.g.save(s_rand)
+            import gateway as gw_mod
+            original_compress = gw_mod.gzip.compress
+            try:
+                gw_mod.gzip.compress = lambda data, compresslevel=6: data + b"extra"
+                status, inc_headers, inc_raw = fetch(f"/v1/sessions/{s_rand['id']}", accept_encoding="gzip")
+                self.assertEqual(status, 200)
+                self.assertGreaterEqual(len(inc_raw), GZIP_MIN_BYTES)
+                self.assertNotIn("Content-Encoding", inc_headers)
+                self.assertEqual(inc_headers.get("Vary"), "Accept-Encoding")
+                self.assertEqual(json.loads(inc_raw.decode("utf-8"))["id"], s_rand["id"])
+            finally:
+                gw_mod.gzip.compress = original_compress
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+    def test_persist_snapshot_skips_stale_revision_out_of_order(self):
+        s = self.g.create({})
+        sid = s["id"]
+        with self.g.lock:
+            s1, _ = self.g._get_live_session_locked(sid)
+            s1["name"] = "Revision One"
+            snap_old = self.g._stage_save_locked(s1)
+            s1["name"] = "Revision Two"
+            snap_new = self.g._stage_save_locked(s1)
+
+        self.assertGreater(snap_new["revision"], snap_old["revision"])
+        # Commit newer revision first, then attempt to commit stale snapshot.
+        self.assertTrue(self.g._persist_snapshot(snap_new))
+        self.assertFalse(self.g._persist_snapshot(snap_old))
+
+        with self.g._db_lock:
+            persisted = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+        self.assertEqual(persisted["name"], "Revision Two")
+        self.assertEqual(persisted["revision"], snap_new["revision"])
+        self.assertEqual(self.g.get(sid)["name"], "Revision Two")
+
+    def test_read_your_own_writes_during_inflight_turn_completion(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        try:
+            self.g.submit(sid, {"text": "work", "requestID": str(uuid.uuid4())})
+            self.assertIn(sid, self.g.active_sessions)
+            # Simulate turn completion staging the snapshot and popping active_sessions before commit finishes.
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["messages"][-1]["text"] = "final output"
+                live["running"] = False
+                live["modified"] = time.time() + 10
+                snap = self.g._stage_save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
+
+            # SQLite still has running=True until _persist_snapshot commits.
+            with self.g._db_lock:
+                db_row = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertTrue(db_row["running"])
+
+            # Concurrent readers must observe the completed state via _pending_saves.
+            got = self.g.get(sid)
+            self.assertFalse(got["running"])
+            self.assertEqual(got["messages"][-1]["text"], "final output")
+
+            all_sessions = {item["id"]: item for item in self.g.sessions()}
+            self.assertFalse(all_sessions[sid]["running"])
+            self.assertEqual(all_sessions[sid]["messages"][-1]["text"], "final output")
+
+            summaries = {item["id"]: item for item in self.g.session_summaries()}
+            self.assertFalse(summaries[sid]["running"])
+
+            rev, running, payload = self.g.sse_state(sid, -1)
+            self.assertFalse(running)
+            self.assertEqual(rev, snap["revision"])
+            self.assertEqual(json.loads(payload.decode()[6:])["messages"][-1]["text"], "final output")
+
+            # After commit finishes, _pending_saves is cleared and SQLite is updated.
+            self.assertTrue(self.g._persist_snapshot(snap))
+            self.assertNotIn(sid, self.g._pending_saves)
+            with self.g._db_lock:
+                db_row_after = json.loads(self.g.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+            self.assertFalse(db_row_after["running"])
+            self.assertEqual(db_row_after["messages"][-1]["text"], "final output")
+        finally:
+            self.g.run = orig_run
+
+    def test_delete_prevents_inflight_snapshot_resurrection(self):
+        s = self.g.create({})
+        sid = s["id"]
+        with self.g.lock:
+            live, _ = self.g._get_live_session_locked(sid)
+            live["name"] = "In-Flight Update"
+            inflight_snap = self.g._stage_save_locked(live)
+
+        # Delete happens while inflight_snap has not yet been persisted.
+        self.g.delete(sid)
+        self.assertNotIn(sid, self.g._pending_saves)
+
+        # Late persistence of the in-flight snapshot must be skipped and not resurrect the session.
+        self.assertFalse(self.g._persist_snapshot(inflight_snap))
+        self.assertNotIn(sid, self.g._pending_saves)
+        with self.g._db_lock:
+            self.assertIsNone(self.g.db.execute("SELECT id FROM sessions WHERE id=?", (sid,)).fetchone())
+            self.assertIsNone(self.g.db.execute("SELECT id FROM session_summaries WHERE id=?", (sid,)).fetchone())
+        with self.assertRaises(Failure) as err:
+            self.g.get(sid)
+        self.assertEqual(err.exception.status, 404)
+
+    def test_checkpoint_commit_error_restores_dirty_flag(self):
+        s = self.g.create({})
+        sid = s["id"]
+        orig_run = self.g.run
+        self.g.run = lambda _sid, _prompt: None
+        try:
+            self.g.submit(sid, {"text": "checkpoint", "requestID": str(uuid.uuid4())})
+            with self.g.lock:
+                self.g.active_sessions[sid]["last_flush"] -= 120.0
+                live, is_active = self.g._get_live_session_locked(sid)
+                live["messages"][-1]["text"] = "unsaved"
+                snap = self.g._record_mutation_locked(live, is_active, force_flush=False)
+                self.assertIsNotNone(snap)
+                self.assertFalse(self.g.active_sessions[sid]["dirty"])
+
+            class FailingDBProxy:
+                def execute(self, *args, **kwargs):
+                    raise sqlite3.OperationalError("simulated disk error")
+                def commit(self):
+                    raise sqlite3.OperationalError("simulated disk error")
+
+            orig_db = self.g.db
+            self.g.db = FailingDBProxy()
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.g._persist_snapshot(snap, mark_dirty_on_error=True)
+            finally:
+                self.g.db = orig_db
+
+            self.assertTrue(self.g.active_sessions[sid]["dirty"])
+        finally:
+            self.g.run = orig_run
+            with self.g.lock:
+                live, _ = self.g._get_live_session_locked(sid)
+                live["running"] = False
+                self.g._save_locked(live)
+                self.g.active_sessions.pop(sid, None)
+                self.g.active.discard(sid)
 
 
 if __name__ == "__main__":
