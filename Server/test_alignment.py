@@ -406,6 +406,10 @@ class AlignmentTests(unittest.TestCase):
 
             # accept-edits mode: in-workspace writes and artifact writes auto-allow, smuggled writes and run_command still ask
             self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py"), "EmptyFile": False}, agent_mode="accept-edits")["decision"], "allow")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "FullPath": True})["decision"], "allow")
+            self.assertEqual(run_hook("write_to_file", {"TargetFile": str(self.project_a / "new.py"), "EmptyFile": str(outside)}, agent_mode="accept-edits", approve=False)["decision"], "deny")
+            self.assertEqual(run_hook("find_by_name", {"SearchDirectory": str(self.project_a), "FullPath": str(outside)}, approve=False)["decision"], "deny")
             self.assertEqual(run_hook("write_file", {"Path": str(self.project_a / "new.py")}, agent_mode="accept-edits")["decision"], "allow")
             self.assertEqual(run_hook("edit_file", {"Path": str(self.project_a / "src.py")}, agent_mode="accept-edits")["decision"], "allow")
             self.assertEqual(

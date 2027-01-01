@@ -478,7 +478,18 @@ enum NativeBoundedStreamReader {
                     completionHandler(.cancel)
                     return
                 }
-                fileHandle = handle
+                lock.lock()
+                let alreadyFinished = finished
+                if !alreadyFinished {
+                    fileHandle = handle
+                }
+                lock.unlock()
+                if alreadyFinished {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    completionHandler(.cancel)
+                    return
+                }
             } else if http.expectedContentLength > 0 {
                 let initialCapacity = min(Int(http.expectedContentLength), min(maxBytes, 1024 * 1024))
                 buffer.reserveCapacity(initialCapacity)
@@ -493,11 +504,19 @@ enum NativeBoundedStreamReader {
                 return
             }
             receivedBytes += data.count
-            if let handle = fileHandle {
-                do {
-                    try handle.write(contentsOf: data)
-                } catch {
-                    fail(error, cancelTask: dataTask)
+            if destinationURL != nil {
+                var writeError: Error?
+                lock.lock()
+                if !finished, let handle = fileHandle {
+                    do {
+                        try handle.write(contentsOf: data)
+                    } catch {
+                        writeError = error
+                    }
+                }
+                lock.unlock()
+                if let writeError {
+                    fail(writeError, cancelTask: dataTask)
                 }
             } else {
                 buffer.append(data)

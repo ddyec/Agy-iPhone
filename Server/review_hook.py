@@ -30,6 +30,7 @@ KNOWN_PATH_KEYS = {
     for key in keys
 }
 PATH_KEY_TOKENS = ("path", "file", "dir", "root")
+NON_PATH_BOOL_KEYS = {"emptyfile", "fullpath"}
 
 
 def _match_root(candidate: Path, resolved_roots: list[Path]):
@@ -120,6 +121,8 @@ def _extract_tool_target(
         if not isinstance(key, str):
             return None
         if _is_path_like_key(key):
+            if key.lower() in NON_PATH_BOOL_KEYS and isinstance(value, bool):
+                continue
             if key not in expected_keys or not isinstance(value, str):
                 return None
             matched_values.append(value)

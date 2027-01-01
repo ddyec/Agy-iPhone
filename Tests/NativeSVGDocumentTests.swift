@@ -1,5 +1,9 @@
 import Foundation
 
+private func isOnMainThread() -> Bool {
+    Thread.isMainThread
+}
+
 @MainActor
 private final class InlineSVGPreviewHarness {
     struct FakeImage: Equatable, Sendable {
@@ -179,7 +183,7 @@ private final class InlineSVGPreviewHarness {
 
         // 4e. Detached decoding runs off the main thread
         let ranOffMainThread = await Task.detached(priority: .userInitiated) {
-            !Thread.isMainThread && NativeSVGDocument.isSafeMarkup(Data(validFragmentHref.utf8))
+            !isOnMainThread() && NativeSVGDocument.isSafeMarkup(Data(validFragmentHref.utf8))
         }.value
         check(ranOffMainThread, "Detached SVG validation runs off the main thread")
 
