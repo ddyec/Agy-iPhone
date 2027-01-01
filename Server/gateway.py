@@ -1823,11 +1823,17 @@ class Gateway:
                 snapshot = self._stage_save_locked(s)
                 self.active_sessions.pop(sid, None)
                 self.processes.pop(sid, None)
-                self.active.discard(sid)
                 self.stopping.discard(sid)
                 successful = not bool(s.get("error"))
-            self._persist_snapshot(snapshot)
-            self.followups.finished(sid, successful)
+            def settle_active():
+                with self.lock:
+                    self.active.discard(sid)
+            try:
+                self._persist_snapshot(snapshot)
+            except BaseException:
+                settle_active()
+                raise
+            self.followups.finished(sid, successful, on_settled=settle_active)
 
     @staticmethod
     def terminate(process):

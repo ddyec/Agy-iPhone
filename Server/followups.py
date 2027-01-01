@@ -209,20 +209,35 @@ class Followups:
                     item['status']='held'; item['error']=reason; self.write(item)
             self.touch(sid)
 
-    def finished(self, sid, successful):
+    def finished(self, sid, successful, on_settled=None):
         g = self.g
-        with g.lock:
-            with g._db_lock:
-                changed = False
-                for item in self.items(sid):
-                    if item['status'] in ('running','delivered'):
-                        item['status']='done'; self.write(item); changed = True
-                if changed:
-                    g.db.commit()
-                if not successful:
-                    self.hold(sid, '当前任务停止或出错，后续消息已暂停。')
-                    return
-        self.dispatch_next(sid)
+        has_pending = False
+        settled = False
+        try:
+            with g.lock:
+                with g._db_lock:
+                    items = self.items(sid)
+                    changed = False
+                    for item in items:
+                        if item['status'] in ('running','delivered'):
+                            item['status']='done'; self.write(item); changed = True
+                    if changed:
+                        g.db.commit()
+                    if not successful:
+                        self.hold(sid, '当前任务停止或出错，后续消息已暂停。')
+                        if on_settled is not None:
+                            on_settled()
+                            settled = True
+                        return
+                    has_pending = any(v['status']=='pending' for v in items)
+                    if on_settled is not None:
+                        on_settled()
+                        settled = True
+        finally:
+            if not settled and on_settled is not None:
+                on_settled()
+        if has_pending:
+            self.dispatch_next(sid)
 
     def dispatch_next(self, sid):
         g = self.g
