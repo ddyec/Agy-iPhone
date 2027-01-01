@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 @main struct NativePresentationTests {
     static func main() throws {
@@ -549,6 +552,78 @@ import Foundation
         check(fastCounts.added == 2 && fastCounts.removed == 1, "Fast diff counter matches full diff computation")
         let precomputedEditSummary = NativeToolExecutionAnalyzer.analyzeSummary(editMsg.presented[0], precomputedDiffCounts: NativeDiffCounts(added: 9, removed: 4))
         check(precomputedEditSummary.diffAdded == 9 && precomputedEditSummary.diffRemoved == 4, "analyzeSummary reuses precomputedDiffCounts when provided")
+
+        // External host safety validation and redirect policy checks
+        let blockedExternalURLs = [
+            "https://127.0.0.1/a.png",
+            "https://10.0.0.1/a.png",
+            "https://172.16.0.1/a.png",
+            "https://192.168.1.1/a.png",
+            "https://100.64.0.1/a.png",
+            "https://169.254.169.254/a.png",
+            "https://0.0.0.0/a.png",
+            "https://[::1]/a.png",
+            "https://[fe80::1]/a.png",
+            "https://[fc00::1]/a.png",
+            "https://[fd12::1]/a.png",
+            "https://[::]/a.png",
+            "https://[::ffff:127.0.0.1]/a.png",
+            "https://[::ffff:192.168.1.1]/a.png",
+            "https://localhost/a.png",
+            "https://sub.localhost/a.png",
+            "https://localhost./a.png",
+            "https://printer.local/a.png",
+            "https://service.internal/a.png",
+            "https://intranet/a.png",
+            "https://127.1/a.png",
+            "https://0177.0.0.1/a.png",
+            "https://agy.yectech.uk/a.png",
+            "http://example.org/a.png",
+            "https://user:pass@example.org/a.png"
+        ]
+        let redirectPolicy = AGYExternalRedirectPolicy(gatewayHost: "custom-gw.example.com")
+        let dummyResponse = HTTPURLResponse(url: URL(string: "https://example.org/start.png")!, statusCode: 302, httpVersion: nil, headerFields: nil)!
+        let dummySession = URLSession(configuration: .ephemeral)
+        let dummyTask = dummySession.dataTask(with: URL(string: "https://example.org/start.png")!)
+        defer { dummySession.invalidateAndCancel() }
+
+        for raw in blockedExternalURLs {
+            let candidate = URL(string: raw)!
+            check(!NativeDownloadLinks.isExternalFile(candidate), "isExternalFile must reject \(raw)")
+            check(AGYExternalRedirectPolicy.sanitizedRedirect(for: URLRequest(url: candidate)) == nil, "Redirect policy must reject \(raw)")
+            var callbackResult: URLRequest? = URLRequest(url: candidate)
+            redirectPolicy.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: URLRequest(url: candidate)) { redirected in
+                callbackResult = redirected
+            }
+            check(callbackResult == nil, "Delegate redirect callback must reject \(raw)")
+        }
+
+        // Custom gateway host is also blocked on initial fetch and redirect
+        let customGatewayURL = URL(string: "https://custom-gw.example.com/secret.png")!
+        check(!NativeDownloadLinks.isExternalFile(customGatewayURL, gatewayHost: "custom-gw.example.com"), "isExternalFile must reject custom gateway host")
+        check(AGYExternalRedirectPolicy.sanitizedRedirect(for: URLRequest(url: customGatewayURL), gatewayHost: "custom-gw.example.com") == nil, "Redirect policy must reject redirect back to custom gateway host")
+
+        // Public HTTPS external hosts are allowed and sensitive headers are stripped on redirect
+        let allowedExternalURLs = [
+            "https://example.org/photo.png",
+            "https://93.184.216.34/photo.png",
+            "https://[2606:4700:4700::1111]/photo.png"
+        ]
+        for raw in allowedExternalURLs {
+            let candidate = URL(string: raw)!
+            check(NativeDownloadLinks.isExternalFile(candidate), "isExternalFile must allow public HTTPS host \(raw)")
+            var req = URLRequest(url: candidate)
+            req.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
+            req.setValue("sid=123", forHTTPHeaderField: "Cookie")
+            req.setValue("image/png", forHTTPHeaderField: "Accept")
+            let sanitized = AGYExternalRedirectPolicy.sanitizedRedirect(for: req, gatewayHost: "custom-gw.example.com")
+            check(sanitized != nil, "Redirect policy must allow public HTTPS host \(raw)")
+            check(sanitized?.value(forHTTPHeaderField: "Authorization") == nil, "Redirect policy must strip Authorization header")
+            check(sanitized?.value(forHTTPHeaderField: "Cookie") == nil, "Redirect policy must strip Cookie header")
+            check(sanitized?.value(forHTTPHeaderField: "Accept") == "image/png", "Redirect policy must preserve non-sensitive headers")
+        }
+
+        check(NativeDownloadLinks.files(in: "![local](https://127.0.0.1/a.png)\n![lan](https://192.168.1.1/b.png)\n![mdns](https://printer.local/c.png)", cwd: "/workspace").isEmpty, "Markdown extraction must ignore private, loopback, and local external links")
 
         print("Passed \(checks) conversation presentation and download link checks")
     }
