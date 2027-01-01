@@ -2,6 +2,7 @@
 """Authenticated iPhone adapter for agy stream-json. Python 3.10+, no dependencies."""
 import argparse
 import copy
+import gzip
 import hashlib
 import hmac
 import json
@@ -31,6 +32,27 @@ MAX_BODY = 256 * 1024
 MAX_FILE = 25 * 1024 * 1024
 MAX_ATTACHMENTS = 8
 MAX_TOTAL = 50 * 1024 * 1024
+GZIP_MIN_BYTES = 1024
+
+
+def accepts_gzip(header):
+    if not header:
+        return False
+    for part in header.split(","):
+        tokens = [t.strip() for t in part.split(";") if t.strip()]
+        if not tokens or tokens[0].lower() != "gzip":
+            continue
+        q = 1.0
+        for param in tokens[1:]:
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    q = float(val.strip())
+                except ValueError:
+                    q = 0.0
+                break
+        return q > 0.0
+    return False
 
 
 class Failure(Exception):
@@ -1708,8 +1730,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, code, value):
         data = json.dumps(value, ensure_ascii=False).encode()
+        compressed = False
+        encoding_header = ",".join(self.headers.get_all("Accept-Encoding") or ()) if self.headers else ""
+        if len(data) >= GZIP_MIN_BYTES and accepts_gzip(encoding_header):
+            gz = gzip.compress(data, compresslevel=6)
+            if len(gz) < len(data):
+                data = gz
+                compressed = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()

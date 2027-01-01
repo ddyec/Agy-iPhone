@@ -1,6 +1,9 @@
+import base64
+import gzip
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -11,7 +14,7 @@ import urllib.request
 import urllib.error
 import uuid
 
-from gateway import Gateway, Server, Failure
+from gateway import Gateway, Server, Failure, GZIP_MIN_BYTES, accepts_gzip
 
 FAKE = '''#!/usr/bin/env python3
 import json,sys,time
@@ -508,6 +511,108 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(recovered["messages"], running_session["messages"])
         finally:
             upgraded.db.close()
+
+    def test_accepts_gzip_header_parsing(self):
+        self.assertFalse(accepts_gzip(""))
+        self.assertFalse(accepts_gzip(None))
+        self.assertTrue(accepts_gzip("gzip"))
+        self.assertTrue(accepts_gzip("GZIP"))
+        self.assertTrue(accepts_gzip("deflate, gzip, br"))
+        self.assertTrue(accepts_gzip("br, gzip;q=0.5"))
+        self.assertTrue(accepts_gzip("gzip;q=1.0"))
+        self.assertFalse(accepts_gzip("gzip;q=0"))
+        self.assertFalse(accepts_gzip("gzip; q=0.0"))
+        self.assertFalse(accepts_gzip("deflate, gzip;q=0.000, br"))
+        self.assertFalse(accepts_gzip("gzip;q=invalid"))
+        self.assertFalse(accepts_gzip("gzip;q=nan"))
+        self.assertFalse(accepts_gzip("deflate, br"))
+        self.assertFalse(accepts_gzip("gzipped"))
+        self.assertFalse(accepts_gzip("*"))
+
+    def test_http_gzip_compression_negotiation(self):
+        # Populate a multi-turn session whose JSON representation is well above GZIP_MIN_BYTES.
+        s = self.g.create({})
+        sid = s["id"]
+        for i in range(20):
+            s["messages"].append({"id": f"u{i}", "role": "user", "text": f"Turn {i}: please inspect the gateway compression behavior."})
+            s["messages"].append({"id": f"a{i}", "role": "assistant", "text": f"Turn {i} reply: " + ("repetitive markdown response content " * 8)})
+        self.g.save(s)
+
+        server = Server(("127.0.0.1", 0), self.g)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+
+        def fetch(path, method="GET", body=None, accept_encoding=None):
+            headers = {"Authorization": "Bearer " + self.g.key}
+            if accept_encoding is not None:
+                headers["Accept-Encoding"] = accept_encoding
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+
+        try:
+            # 1. Large multi-turn session response without Accept-Encoding stays plain UTF-8 JSON.
+            status, plain_headers, plain_raw = fetch(f"/v1/sessions/{sid}")
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(len(plain_raw), GZIP_MIN_BYTES)
+            self.assertNotIn("Content-Encoding", plain_headers)
+            self.assertEqual(plain_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(plain_headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(plain_headers.get("Cache-Control"), "no-store")
+            self.assertEqual(int(plain_headers["Content-Length"]), len(plain_raw))
+            plain_json = json.loads(plain_raw.decode("utf-8"))
+
+            # 2. Same response with Accept-Encoding: gzip is compressed and significantly smaller.
+            status, gz_headers, gz_raw = fetch(f"/v1/sessions/{sid}", accept_encoding="gzip, deflate")
+            self.assertEqual(status, 200)
+            self.assertEqual(gz_headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(gz_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(gz_headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(gz_headers.get("Cache-Control"), "no-store")
+            self.assertEqual(int(gz_headers["Content-Length"]), len(gz_raw))
+            self.assertLess(len(gz_raw), len(plain_raw) // 2)
+            self.assertEqual(json.loads(gzip.decompress(gz_raw).decode("utf-8")), plain_json)
+
+            # 3. Accept-Encoding omitting gzip or explicitly setting q=0 returns plain JSON.
+            for header_val in ("deflate, br", "gzip;q=0", "br, gzip; q=0.0"):
+                status, hdrs, raw = fetch(f"/v1/sessions/{sid}", accept_encoding=header_val)
+                self.assertEqual(status, 200)
+                self.assertNotIn("Content-Encoding", hdrs)
+                self.assertEqual(hdrs.get("Vary"), "Accept-Encoding")
+                self.assertEqual(raw, plain_raw)
+
+            # 4. Small JSON response below GZIP_MIN_BYTES stays uncompressed even with Accept-Encoding: gzip.
+            status, small_headers, small_raw = fetch("/v1/status", accept_encoding="gzip")
+            self.assertEqual(status, 200)
+            self.assertLess(len(small_raw), GZIP_MIN_BYTES)
+            self.assertNotIn("Content-Encoding", small_headers)
+            self.assertEqual(small_headers.get("Vary"), "Accept-Encoding")
+            self.assertEqual(json.loads(small_raw.decode("utf-8"))["name"], "AGY")
+
+            # 5. Incompressible payload >= GZIP_MIN_BYTES stays uncompressed if gzip does not shrink it.
+            s_rand = self.g.create({})
+            # Random bytes encoded as base64 can still compress slightly; mock gzip.compress to
+            # deterministically verify the len(gz) < len(data) guard.
+            s_rand["messages"].append({"id": "r1", "role": "user", "text": base64.b64encode(os.urandom(GZIP_MIN_BYTES)).decode("ascii")})
+            self.g.save(s_rand)
+            import gateway as gw_mod
+            original_compress = gw_mod.gzip.compress
+            try:
+                gw_mod.gzip.compress = lambda data, compresslevel=6: data + b"extra"
+                status, inc_headers, inc_raw = fetch(f"/v1/sessions/{s_rand['id']}", accept_encoding="gzip")
+                self.assertEqual(status, 200)
+                self.assertGreaterEqual(len(inc_raw), GZIP_MIN_BYTES)
+                self.assertNotIn("Content-Encoding", inc_headers)
+                self.assertEqual(inc_headers.get("Vary"), "Accept-Encoding")
+                self.assertEqual(json.loads(inc_raw.decode("utf-8"))["id"], s_rand["id"])
+            finally:
+                gw_mod.gzip.compress = original_compress
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
 
 
 if __name__ == "__main__":
