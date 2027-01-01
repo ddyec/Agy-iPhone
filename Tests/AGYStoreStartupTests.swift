@@ -400,6 +400,16 @@ private func sessionsListJSON(id: String) -> Data {
     return Data("{\"sessions\":[\(item)]}".utf8)
 }
 
+private func syncWaitSemaphore(_ semaphore: DispatchSemaphore, timeout: TimeInterval) -> Bool {
+    semaphore.wait(timeout: .now() + timeout) == .success
+}
+
+private func waitSemaphoreAsync(_ semaphore: DispatchSemaphore, timeout: TimeInterval) async -> Bool {
+    await Task.detached(priority: .userInitiated) {
+        syncWaitSemaphore(semaphore, timeout: timeout)
+    }.value
+}
+
 @main
 struct AGYStoreStartupTests {
     @MainActor
@@ -441,10 +451,10 @@ struct AGYStoreStartupTests {
             let harness = StartupHarness(cache: cache, defaults: defaults, credentials: credentials)
             let connectTask = Task { await harness.connect(credentials) }
 
-            let barrierHit = allDispatched.wait(timeout: .now() + 2.0)
-            precondition(barrierHit == .success, "Expected /v1/status, /v1/models, and /v1/sessions to dispatch concurrently before the first response returns")
+            let barrierHit = await waitSemaphoreAsync(allDispatched, timeout: 2.0)
+            precondition(barrierHit, "Expected /v1/status, /v1/models, and /v1/sessions to dispatch concurrently before the first response returns")
             for _ in 0..<3 { releaseGate.signal() }
-            await connectTask.value
+            _ = await connectTask.value
 
             precondition(harness.connected, "Harness should be connected after parallel startup")
             precondition(harness.keychainWrites == 1, "Credentials must be written once before connected")
@@ -572,8 +582,8 @@ struct AGYStoreStartupTests {
             precondition(harness.connected, "connected must become true without waiting for /v1/workspace")
             precondition(harness.cwd == "/workspace/deleted-subdir", "cwd starts at saved value before async validation completes")
 
-            let started = workspaceStarted.wait(timeout: .now() + 2.0)
-            precondition(started == .success, "Async /v1/workspace validation should be dispatched")
+            let started = await waitSemaphoreAsync(workspaceStarted, timeout: 2.0)
+            precondition(started, "Async /v1/workspace validation should be dispatched")
             releaseWorkspace.signal()
             await harness.workspaceValidationTask?.value
 
@@ -614,10 +624,10 @@ struct AGYStoreStartupTests {
             let cache = NativeCache(folder: tempRoot.appendingPathComponent("test6", isDirectory: true))
             let harness = StartupHarness(cache: cache, defaults: defaults, credentials: credentials)
             let firstTask = Task { await harness.connect(credentials) }
-            _ = firstStarted.wait(timeout: .now() + 2.0)
+            _ = await waitSemaphoreAsync(firstStarted, timeout: 2.0)
             await harness.connect(secondCredentials)
             for _ in 0..<3 { releaseFirst.signal() }
-            await firstTask.value
+            _ = await firstTask.value
 
             precondition(harness.connected, "Second connect must succeed")
             precondition(harness.accountProfile == "fresh-second", "Stale first connect must not overwrite newer accountProfile")
