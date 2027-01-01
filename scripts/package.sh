@@ -18,6 +18,8 @@ xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift 
 build/store-observation
 xcrun swiftc -parse-as-library Sources/NativeCore.swift Sources/AGYDomain.swift Sources/NativeNetworking.swift Sources/NativeDownloadLinks.swift Sources/NativeMarkdownTableSupport.swift Tests/NativeMarkdownTableTests.swift -o build/markdown-table
 build/markdown-table
+xcrun swiftc -parse-as-library Sources/NativeSVGDocument.swift Tests/NativeSVGDocumentTests.swift -o build/svg-document
+build/svg-document
 swift scripts/prepare-icon.swift
 xcodebuild -project AGY.xcodeproj -scheme AGY -configuration Release \
   -destination 'generic/platform=iOS' -archivePath build/AGY.xcarchive \
